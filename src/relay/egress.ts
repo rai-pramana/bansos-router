@@ -146,6 +146,10 @@ const IP_BUCKET_TARGETS = new Set([
   "https://api.llm7.io",
   "https://api.beatapi.io",
 ]);
+// Candidates a per-address gateway may try. Bounds the worst case to ~5 refused
+// round-trips instead of the 50s a full 12-wide walk reached.
+const IP_BUCKET_WALK_ALTERNATES = 4;
+
 /** Is this upstream a keyless gateway that meters per egress address? */
 export function isIpBucketTarget(url: string | undefined): boolean {
   if (!url) return false;
@@ -597,7 +601,21 @@ export async function relayFetch(
 
   const now = Date.now();
   const spread = isSpreadTarget(u.origin);
-  const maxAlternates = spread ? MAX_SPREAD_ALTERNATES : MAX_ALTERNATES;
+  // How many addresses one request may try before the caller gets the 429.
+  //
+  // Measured over 316 real Ernie 429s: median 0s (a park, not a walk), p90
+  // 11.8s, MAX 50s. The tail is the whole problem - a chat turn that hangs 50
+  // seconds and then fails is worse than one that fails in 10, because the caller
+  // cannot tell it apart from a slow model.
+  //
+  // A per-address row is shallow (6-8) and the sticky window keeps the head
+  // fresh, so five candidates is enough to cross a dry head. opencode's rows are
+  // deep but its fleet is often mostly spent, so it keeps the wide walk.
+  const maxAlternates = IP_BUCKET_TARGETS.has(u.origin)
+    ? IP_BUCKET_WALK_ALTERNATES
+    : spread
+      ? MAX_SPREAD_ALTERNATES
+      : MAX_ALTERNATES;
   // The model id decides WHICH daily bucket the upstream counts this request
   // against (util_ipRateLimiter.ts: dailyInterval = YYYYMMDD +
   // modelId.slice(0,2) for a model with its own rateLimit), so the penalty
@@ -862,6 +880,28 @@ export async function relayFetch(
           return fetch(targetUrl, init);
         }
       }
+    }
+  }
+  // One more window, but only on a per-address gateway.
+  //
+  // The first window is deliberately short so a dry fleet fails fast instead of
+  // hanging 50s (measured max). That makes the walk give up while perfectly good
+  // addresses are still untried, so a single extra window buys most of the
+  // success rate back at a bounded cost: two windows, never the whole fleet.
+  //
+  // Only a quota answer earns the extra pass. A transport error or a refusal says
+  // something about the route, not about a row, and repeating it would just pay
+  // the same timeout twice.
+  if (IP_BUCKET_TARGETS.has(u.origin) && first.kind === "quota") {
+    const lastTried = candidates[candidates.length - 1];
+    const from = lastTried ? allCandidates.indexOf(lastTried) + 1 : walkBudget;
+    const extra = allCandidates
+      .slice(from, from + walkBudget)
+      .filter((c) => !penalized(c, Date.now(), u, model));
+    for (const c of extra) {
+      const a = await attempt(c);
+      record(a);
+      if (a.kind === "ok") return markRelayUsed(a.res, a.url);
     }
   }
   // The fleet could not serve it and the reason was a spent allowance. The local

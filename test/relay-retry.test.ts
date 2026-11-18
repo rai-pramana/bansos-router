@@ -306,6 +306,31 @@ test("a spread lane without a per-address row still rotates every request", asyn
   }
 });
 
+// The first window is short so a dry fleet fails fast instead of hanging (the
+// measured max was 50s). That makes the walk give up while good addresses are
+// still untried, so one extra window buys the success rate back at bounded cost.
+test("a per-address gateway tries a second window before giving up", async () => {
+  const fleet = Array.from({ length: 12 }, (_, i) => `https://r${i + 1}.example`);
+  // r1..r5 spent their row, r6 has room
+  const { calls, restore } = stubFetch((url) => (url.includes("r6") ? 200 : 429));
+  try {
+    const res = await relayFetch(
+      state(fleet[0]!, fleet.slice(1)),
+      "https://api.kilo.ai/api/gateway/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: '{"model":"baidu/ernie-5.5-flash-preview:free"}',
+      },
+    );
+    assert.equal(res.status, 200, "the 6th address is inside the second window");
+    assert.ok(calls.length >= 6, `must have reached the second window, saw ${calls.length}`);
+    assert.ok(calls.length <= 10, `must not walk the whole fleet, saw ${calls.length}`);
+  } finally {
+    restore();
+  }
+});
+
 test("a per-address 429 is walked, not raced: only the address that answers is spent", async () => {
   // It looks free to race a per-address 429 - the refusal itself costs nothing -
   // but every candidate that ANSWERS spends one request of that address' row, and
