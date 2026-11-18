@@ -16,7 +16,13 @@ const MAX_COOLDOWN_MS = 15 * 60_000;
 // long enough to stop a hot loop, short enough that the caller's retry still
 // reaches a fresh address. The upstream's own Retry-After belongs to the bucket
 // of ONE address and must not be applied to the model as a whole.
-export const NON_EXHAUSTED_429_COOLDOWN_MS = 5_000;
+//
+// 1.5s, not the 5s this started at. The park was sized when a failed walk cost
+// ~26s, so re-probing felt expensive and parking felt cheap. The per-address walk
+// is now short (IP_BUCKET_WALK_ALTERNATES + one extra window) and spreads over
+// many addresses, so the trade flipped: 5s turns one dry head into five seconds
+// of instant 429s for every caller - precisely "the model stopped being ready".
+export const NON_EXHAUSTED_429_COOLDOWN_MS = 1_500;
 // A daily free-tier quota is not a burst limit: the upstream says exactly when
 // the bucket refills (Retry-After points at the next UTC midnight, up to 24h).
 // Parking such a model for the flat 15 minutes above means the next request
