@@ -265,8 +265,8 @@ export function noteWarpLatency(ms: number): void {
   if (ms >= WARP_SLOW_THRESHOLD_MS) _warpSlowUntil = Date.now() + WARP_SLOW_COOLDOWN_MS;
 }
 
-/** Is WARP currently too slow to pay for first? */
-export function warpIsSlow(): boolean {
+/** Is WARP currently too slow to pay for first? Internal: `egressOrder` is the API. */
+function warpIsSlow(): boolean {
   return Date.now() < _warpSlowUntil;
 }
 

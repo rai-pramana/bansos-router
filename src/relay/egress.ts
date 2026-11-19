@@ -1443,6 +1443,39 @@ export async function relayFetch(
   }
   if (first.kind === "ok") return markRelayUsed(first.res, first.url);
 
+  // Does the refusal already prove the WHOLE pool is closed?
+  //
+  // Some upstreams do not meter per egress address at all, and zen production is
+  // one of them: its edge does not forward x-real-ip, so the daily bucket is keyed
+  // on the literal "unknown" and is shared with every anonymous OpenCode user on
+  // the internet (recorded in src/daemon/server.ts beside the stage upstream,
+  // which exists precisely because production's bucket is global).
+  //
+  // Measured 2026-11-19 23:52 WITA, model deepseek-v4.1-flash-free:
+  //   * all 223 relays answered 429 (222 quota bodies, 1 x 503) - ZERO 200s;
+  //   * the house IP answered 429 in 0.43s, WARP in 0.63s, SAME Retry-After;
+  //   * every Retry-After pointed at 2026-11-20 00:00:00 UTC (daily refill);
+  //   * 56 relay x model combinations across three families: zero 200s.
+  // So no egress identity can escape that bucket, and walking the other twelve
+  // candidates re-learns the same fact. Measured cost of not knowing it: 55 of 70
+  // requests paid a full 8.4s walk (473s of dead time) while one candidate had
+  // already answered in ~0.5s.
+  //
+  // The guard stays narrow on purpose - a wrong "closed" hides real capacity, the
+  // exact failure this lane was already fixed for once:
+  //   * a QUOTA refusal only (a transient/burst 429 clears in seconds and those DO
+  //     recover, so walking them is correct - see the NOTE below);
+  //   * Retry-After must point at a DAILY refill (>= POOL_WIDE_MIN_WINDOW_MS);
+  //   * at least POOL_WIDE_EVIDENCE_MIN distinct addresses refused for this row, so
+  //     one unlucky candidate is never enough.
+  // This only ENDS the walk: it does not park the model, so the next request tries
+  // again from a fresh head and a single 200 still wins.
+  const poolWide =
+    first.kind === "quota" &&
+    zenPoolIsGlobal(u) &&
+    retryAfterLooksDaily(first.res.headers.get("retry-after")) &&
+    quotaRejectedCount(u, model) + 1 >= POOL_WIDE_EVIDENCE_MIN;
+
   // A transient pool 429 on the first candidate is a verdict about the POOL, not about
   // that address: measured 2026-11-19, when the first candidate answered
   // "temporarily rate-limited upstream", 4 of 4 other families answered 429 in the
