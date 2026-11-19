@@ -42,7 +42,10 @@ function relayCalls(calls: Call[]): Call[] {
   return calls.filter((c) => !c.url.includes("ipify") && !c.proxy);
 }
 
-function stubFetch(reply: (url: string, n: number) => number): { calls: Call[]; restore: () => void } {
+function stubFetch(
+  reply: (url: string, n: number) => number,
+  headersFor?: (url: string, status: number) => Record<string, string>,
+): { calls: Call[]; restore: () => void } {
   const calls: Call[] = [];
   const original = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -57,7 +60,10 @@ function stubFetch(reply: (url: string, n: number) => number): { calls: Call[]; 
     const status = reply(url, calls.length);
     return new Response(status === 200 ? '{"ok":true}' : '{"error":{"type":"FreeUsageLimitError"}}', {
       status,
-      headers: { "content-type": "application/json" },
+      headers: Object.assign(
+        { "content-type": "application/json" },
+        headersFor?.(url, status) ?? {},
+      ),
     });
   }) as typeof fetch;
   return { calls, restore: () => { globalThis.fetch = original; } };
@@ -581,6 +587,55 @@ test("a spread lane without a per-address row still rotates every request", asyn
 // The first window is short so a dry fleet fails fast instead of hanging (the
 // measured max was 50s). That makes the walk give up while good addresses are
 // still untried, so one extra window buys the success rate back at bounded cost.
+// The other half of the contract: once the fleet IS known to be mostly spent, the
+// walk probes with a tiny body so a refusal costs 0.6s instead of the upload of a
+// real turn. Without this the cheap-refusal win is lost exactly when it matters.
+test("once refusals accumulate, later candidates are probed with a tiny body", async () => {
+  // The gate opens on EVIDENCE, and evidence accumulates DURING a walk: the first
+  // candidate proves the family refuses, and everything after it is probed cheaply so
+  // a refusal costs 0.6s instead of the upload of a real turn.
+  //
+  // A 429 with a long Retry-After is a quota verdict and counts as evidence; a bare
+  // 429 is a burst limit and proves nothing.
+  const fleet = Array.from({ length: 8 }, (_, i) => `https://r${i + 1}.example`);
+  const { calls, restore } = stubFetch(() => 429, () => ({ "retry-after": "600" }));
+  try {
+    await relayFetch(
+      state(fleet[0]!, fleet.slice(1)),
+      "https://api.kilo.ai/api/gateway/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body:
+          '{"model":"baidu/ernie-5.5-flash-preview:free","messages":[{"role":"user","content":"' +
+          "x".repeat(4000) +
+          '"}]}',
+      },
+    );
+    const bodies = relayCalls(calls).map((c) => String(c.body ?? ""));
+    const probes = bodies.filter((b) => b.includes('"max_tokens":1'));
+    assert.ok(
+      probes.length > 0,
+      `later candidates must be probed, saw ${bodies.length} bodies: ${bodies.map((b) => b.length).join(",")} B`,
+    );
+    for (const b of probes) {
+      assert.ok(b.length < 250, `probe body must be tiny, was ${b.length} B`);
+      assert.ok(
+        b.includes("baidu/ernie-5.5-flash-preview:free"),
+        "the probe must ask about the SAME model, or it tests a different row",
+      );
+    }
+    // The FIRST attempt still carries the caller's real body: probing has a cost, so
+    // it is never paid before there is evidence.
+    assert.ok(
+      bodies[0]!.length > 1000,
+      `the first attempt must carry the real body, was ${bodies[0]!.length} B`,
+    );
+  } finally {
+    restore();
+  }
+});
+
 test("a per-address gateway tries a second window before giving up", async () => {
   const fleet = Array.from({ length: 12 }, (_, i) => `https://r${i + 1}.example`);
   // r1..r5 spent their row, r6 has room
@@ -604,11 +659,10 @@ test("a per-address gateway tries a second window before giving up", async () =>
 });
 
 test("a per-address 429 is walked, not raced: only the address that answers is spent", async () => {
-  // It looks free to race a per-address 429 - the refusal itself costs nothing -
-  // but every candidate that ANSWERS spends one request of that address' row, and
-  // a row is shallow: measured 2026-11-18, one Vercel address went 429 after 8
-  // requests and recovered in 32s. Six workers would spend six rows to serve one
-  // caller, so the walk must stop at the first address that answers.
+  // Probing is gated on the fleet being KNOWN spent, because a probe that SUCCEEDS
+  // costs a full round trip and then the real body is sent again - measured 5.58s vs
+  // 2.46s per family. So on a fleet with no spent evidence the walk sends the real
+  // body directly and stops at the first address that answers.
   const fleet = ["https://r1.example", "https://r2.example", "https://r3.example", "https://r4.example"];
   const { calls, restore } = stubFetch((url) => (url.includes("r1") ? 429 : 200));
   try {
@@ -622,25 +676,15 @@ test("a per-address 429 is walked, not raced: only the address that answers is s
       },
     );
     assert.equal(res.status, 200);
-    // The first attempt carries the real body. After it is refused, the walk
-    // asks r2 with a TINY probe body (a refused attempt costs its upload, and a
-    // real turn is 300-890 KB), then sends the real body to r2.
     assert.deepEqual(
       relayCalls(calls).map((c) => c.url),
-      ["https://r1.example", "https://r2.example", "https://r2.example"],
-      "the walk must stop at the first address that answers",
+      ["https://r1.example", "https://r2.example"],
+      "with no spent evidence the walk must send the real body and stop at the first address that answers",
     );
-    // The probe must be small and must still name the same model, otherwise it
-    // asks a different row than the real turn.
-    const probe = JSON.parse(String(relayCalls(calls)[1]!.body)) as { model?: string; max_tokens?: number };
-    assert.equal(probe.model, "baidu/ernie-5.5-flash-preview:free");
-    assert.equal(probe.max_tokens, 1, "the probe must be the smallest possible body");
-    assert.ok(
-      String(relayCalls(calls)[1]!.body).length < 200,
-      `probe body must be tiny, was ${String(relayCalls(calls)[1]!.body).length} B`,
-    );
-    // And the real body still reaches the winner untouched.
-    assert.equal(String(relayCalls(calls)[2]!.body), '{"model":"baidu/ernie-5.5-flash-preview:free"}');
+    // Both attempts carry the caller's real body: no probe while the fleet is fresh.
+    for (const c of relayCalls(calls)) {
+      assert.equal(String(c.body), '{"model":"baidu/ernie-5.5-flash-preview:free"}');
+    }
   } finally {
     restore();
   }

@@ -161,6 +161,14 @@ const IP_BUCKET_TARGETS = new Set([
 // round-trips instead of the 50s a full 12-wide walk reached.
 const IP_BUCKET_WALK_ALTERNATES = 4;
 
+// Distinct addresses that must have refused before the walk starts probing.
+//
+// Not the majority-of-fleet bar used for parking: that one guards a model-wide
+// verdict and needs ~83 addresses, which no ordinary session reaches. This guards a
+// per-candidate decision ("is this address worth a big upload?"), where a few
+// refusals are already evidence and being wrong costs one round trip.
+const PROBE_EVIDENCE_BAR = 3;
+
 // Wall-clock ceiling for a walk that has already failed once.
 //
 // Counting candidates was not enough: each refused candidate cost seconds because
@@ -1161,6 +1169,18 @@ export async function relayFetch(
   // up to 6 healthy addresses on every call.
   const fleetKnownSpent =
     quotaRejectedCount(u, model) >= fleetSpentThreshold(state.relays.length);
+  // A LOWER bar for deciding to probe.
+  //
+  // fleetKnownSpent answers "may the daemon park this model?", which needs a majority
+  // of ~166 addresses - so on any ordinary session it is false, and gating the probe
+  // on it meant the probe never ran (measured: 0 tiny bodies out of a full walk).
+  //
+  // The question the walk actually asks is narrower: "have the addresses I am about
+  // to try already shown they refuse?" A handful of recent refusals is enough
+  // evidence for that, and it is cheap to be wrong - a probe on a healthy family
+  // costs one extra round trip, while no probe on a spent one costs a full 890 KB
+  // upload per candidate.
+  const probeWorthIt = quotaRejectedCount(u, model) >= PROBE_EVIDENCE_BAR;
   // Racing stays gated on majority evidence, NOT on the origin.
   //
   // It looks free to race a per-address 429 - the refusal itself costs nothing -
@@ -1192,16 +1212,25 @@ export async function relayFetch(
     // Not a quota rejection: walk the rest one by one. Each step keeps the
     // old semantics, including the direct fallback when the fleet is exhausted.
     //
-    // On a per-address gateway each step asks with a TINY body first: a refused
-    // attempt costs the upload of whatever it sent, and real turns are 300-890 KB
-    // (measured 3.27s to collect a 429 at 227k tokens vs 0.56s at 20). Probing
-    // answers "does this address have room?" in ~0.6s, and only the address that
-    // says yes is asked to carry the real body.
+    // Probing is only worth it when the fleet is KNOWN to be mostly spent.
     //
-    // The walk also runs under a hard deadline. A bounded candidate COUNT still
-    // produced 16-29s failures because each candidate cost seconds; what the
-    // caller experiences is the clock, so the clock is what gets bounded.
-    const probeWalk = IP_BUCKET_TARGETS.has(u.origin);
+    // The rationale for a probe is that a REFUSED attempt costs its upload (0.56s at
+    // 20 tokens vs 3.27s at 227k). True - but a probe that SUCCEEDS pays a full round
+    // trip (relay cold start plus the upstream generating a token) and then the real
+    // body goes to the same relay anyway. Measured 2026-11-19 over the 6 families:
+    //
+    //   probe + real : 5.58s average
+    //   real only    : 2.46s average
+    //
+    // so on a healthy family the probe is a 3.12s LOSS, paid on every request. It
+    // only wins where the family is genuinely spent, which is exactly what
+    // fleetKnownSpent already tracks - so use the evidence we have instead of
+    // probing unconditionally.
+    //
+    // The walk still runs under a hard deadline: a bounded candidate COUNT produced
+    // 16-29s failures because each candidate cost seconds, and the caller
+    // experiences a clock, not a count.
+    const probeWalk = IP_BUCKET_TARGETS.has(u.origin) && probeWorthIt;
     for (let i = 0; i < rest.length; i++) {
       if (outOfTime()) break;
       const url = rest[i]!;
