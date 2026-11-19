@@ -11,6 +11,7 @@ import {
   expireQuotaEvidenceForTest,
   expirePenaltyForTest,
   resetSpreadCursorForTest,
+  interleaveByFamily,
   FLEET_EXHAUSTED_HEADER,
   RELAY_USED_HEADER,
   isIpBucketTarget,
@@ -257,6 +258,60 @@ test("a per-address gateway rotates the walk head when no relay is known good", 
 // time (3.1s vs 1.7s sticky, measured 2026-11-19). Rotating never pays a
 // guaranteed round-trip either. Five uses is the middle: warm connection, and the
 // row (6-8 requests) is left alive.
+// All 161 Vercel relays spend ONE shared bucket upstream (measured twice
+// 2026-11-19: 5 relays spread across the whole list uniformly 429 while 4 of 5
+// relays on other hosts were fresh). Walking the other 160 after the first
+// refusal returns nothing and burns the deadline.
+// Plain rotation put ~160 Vercel URLs ahead of a working Netlify relay, so a walk
+// spent its whole deadline on one shared bucket. Interleaving puts one candidate
+// per family at the head.
+test("the candidate list interleaves families so the head covers several egress identities", () => {
+  const urls = [
+    ...Array.from({ length: 5 }, (_, i) => `https://bansos-relay-sin${i + 1}.vercel.app`),
+    "https://relay.netlify.app",
+    "https://relay.workers.dev",
+  ];
+  const out = interleaveByFamily(urls);
+  assert.equal(out.length, urls.length, "no candidate may be lost");
+  assert.deepEqual(new Set(out), new Set(urls), "no candidate may be invented");
+  // the first three must be three different families
+  const head = new Set(out.slice(0, 3).map((u) => (u.includes("vercel.app") ? "vercel" : new URL(u).hostname)));
+  assert.equal(head.size, 3, `head must cover 3 families, got ${[...head].join(", ")}`);
+  // and a single-family list must be untouched
+  const same = urls.slice(0, 5);
+  assert.deepEqual(interleaveByFamily(same), same, "one family must keep its order");
+});
+
+test("a spent family is walked once, not once per relay", async () => {
+  // 6 Vercel-shaped relays (all one shared bucket) + 1 working Netlify relay
+  const vercel = Array.from({ length: 6 }, (_, i) => `https://bansos-relay-sin${i + 1}.vercel.app`);
+  const netlify = "https://relay.netlify.app";
+  const { calls, restore } = stubFetch((url) => (url.includes("netlify") ? 200 : 429));
+  try {
+    const res = await relayFetch(
+      state(vercel[0]!, [...vercel.slice(1), netlify]),
+      "https://api.kilo.ai/api/gateway/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: '{"model":"baidu/ernie-5.5-flash-preview:free"}',
+      },
+    );
+    assert.equal(res.status, 200, "the working family must be reached");
+    const vercelTried = calls.filter((c) => c.url.includes("vercel.app")).length;
+    assert.ok(
+      vercelTried <= 2,
+      `must not walk every relay of a spent family, tried ${vercelTried}`,
+    );
+    assert.ok(
+      calls.some((c) => c.url.includes("netlify")),
+      "must reach the family that can answer",
+    );
+  } finally {
+    restore();
+  }
+});
+
 test("a per-address gateway sticks to one relay for a few requests, then rotates", async () => {
   const fleet = Array.from({ length: 6 }, (_, i) => `https://r${i + 1}.example`);
   const { calls, restore } = stubFetch(() => 200); // everybody healthy

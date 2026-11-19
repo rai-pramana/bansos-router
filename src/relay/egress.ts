@@ -187,6 +187,30 @@ function probeInit(init: RequestInit): RequestInit {
   };
 }
 
+/**
+ * A group of relays that present ONE egress identity to the upstream.
+ *
+ * Measured 2026-11-19, twice, on the Vercel fleet: 5 relays spread across the
+ * whole list answered identically in the same second (0/5 fresh) while 4 of 5
+ * relays on other hosts were fresh - including both Netlify deployments. Independent
+ * rows refill at independent times (32s and 485s on two Vercel relays), so
+ * all-of-one-family-simultaneously is not chance: the 161 Vercel relays spend ONE
+ * shared bucket upstream.
+ *
+ * This matters for the walk, not for correctness: when that family is spent, every
+ * further Vercel candidate is a guaranteed refusal. Walking them costs the
+ * deadline instead of finding a relay that would have answered.
+ */
+export function relayFamily(url: string): string {
+  try {
+    const host = new URL(url).hostname;
+    if (host.endsWith("vercel.app")) return "vercel";
+    return host;
+  } catch {
+    return url;
+  }
+}
+
 /** Is this upstream a keyless gateway that meters per egress address? */
 export function isIpBucketTarget(url: string | undefined): boolean {
   if (!url) return false;
@@ -600,18 +624,62 @@ function relayCandidates(state: RelayState, now: number, target?: URL, model?: s
   const ranked = rankedRelays();
   for (const u of ranked) push(u);
   for (const r of state.relays) push(r.url);
-  if (
-    spread &&
-    !(ipBucket && lastGood && lastGood.until > now && !stickyBusy && lastGood.count < IP_BUCKET_STICKY_USES) &&
-    out.length > 1
-  ) {
+  const stickyHead =
+    ipBucket && lastGood && lastGood.until > now && !stickyBusy && lastGood.count < IP_BUCKET_STICKY_USES;
+  if (spread && !stickyHead && out.length > 1) {
     // Rotate the list so consecutive requests start on a different relay.
     // The cursor is per (origin, model): each model has its own daily bucket
     // per address, so two different models must not share one rotation
     // position - they would land on the same address together and drain it
     // twice as fast.
     const off = nextSpreadOffset(target!.origin, model, out.length);
-    return out.slice(off).concat(out.slice(0, off));
+    const rotated = out.slice(off).concat(out.slice(0, off));
+    // Interleave FAMILIES at the head.
+    //
+    // The 161 Vercel relays spend ONE shared bucket upstream (measured twice
+    // 2026-11-19), while the Netlify/Cloady/Abasthan/Workers relays each have
+    // their own. Plain rotation put ~160 Vercel URLs ahead of a working Netlify
+    // relay, so a walk spent its whole deadline on one family and reported a 429
+    // that a ready relay could have served.
+    //
+    // Round-robin by family, so the first N candidates are N different egress
+    // identities. Cost when Vercel is healthy: nothing - the head is still a
+    // Vercel relay, and the sticky window still applies.
+    return interleaveByFamily(rotated);
+  }
+  return out;
+}
+
+/**
+ * Reorder so the head contains one candidate per relay family.
+ *
+ * Order within a family is preserved, and so is the relative order of families
+ * (the first family still comes first), so a healthy fleet behaves exactly as
+ * before - this only matters once the first family turns out to be spent.
+ */
+export function interleaveByFamily(urls: string[]): string[] {
+  if (urls.length < 2) return urls;
+  const queues = new Map<string, string[]>();
+  for (const u of urls) {
+    const f = relayFamily(u);
+    const q = queues.get(f);
+    if (q) q.push(u);
+    else queues.set(f, [u]);
+  }
+  if (queues.size < 2) return urls;
+  const order = [...queues.keys()];
+  const out: string[] = [];
+  let added = true;
+  while (added) {
+    added = false;
+    for (const f of order) {
+      const q = queues.get(f)!;
+      const next = q.shift();
+      if (next) {
+        out.push(next);
+        added = true;
+      }
+    }
   }
   return out;
 }
@@ -760,6 +828,16 @@ export async function relayFetch(
   // budget of their sum, and the caller sees the sum.
   const failDeadline = Date.now() + FAILED_WALK_DEADLINE_MS;
   const outOfTime = (): boolean => Date.now() > failDeadline;
+
+  // Families that already answered a quota 429 during THIS request.
+  //
+  // All 161 Vercel relays spend one shared bucket (measured twice, 2026-11-19:
+  // 5 relays spread across the whole list uniformly 429 while 4 of 5 relays on
+  // other hosts were fresh). Once one Vercel relay reports the bucket spent, the
+  // next 160 are guaranteed refusals - walking them burns the deadline and
+  // returns nothing, which is exactly how a request fails after 8s while a
+  // Netlify relay was ready the whole time.
+  const spentFamilies = new Set<string>();
 
   const attempt = async (url: string, probe = false): Promise<Attempt> => {
     let res: Response;
@@ -912,6 +990,11 @@ export async function relayFetch(
   // budget for nothing.
   const first = await attempt(candidates[0]!);
   record(first);
+  // The first attempt's family counts too: it is the one that usually finds the
+  // bucket spent, and the walk must not re-try its 160 siblings.
+  if (first.kind === "quota" && IP_BUCKET_TARGETS.has(u.origin)) {
+    spentFamilies.add(relayFamily(candidates[0]!));
+  }
   if (first.kind === "ok") return markRelayUsed(first.res, first.url);
 
   // A QUOTA 429 means the fleet may be spent, so the REST of the candidates can
@@ -983,6 +1066,9 @@ export async function relayFetch(
     for (let i = 0; i < rest.length; i++) {
       if (outOfTime()) break;
       const url = rest[i]!;
+      // Skip a spent family, but keep the LAST candidate: it is the one that
+      // decides whether the caller gets an upstream answer or a fabricated one.
+      if (probeWalk && spentFamilies.has(relayFamily(url)) && i < rest.length - 1) continue;
       if (probeWalk) {
         // Cheap room check, then hand the real body to an address that said yes.
         const p = await probeFor(url);
@@ -990,8 +1076,10 @@ export async function relayFetch(
           const real = await attempt(url);
           record(real);
           if (real.kind === "ok") return markRelayUsed(real.res, real.url);
+          if (real.kind === "quota") spentFamilies.add(relayFamily(url));
           continue;
         }
+        if (p.kind === "quota") spentFamilies.add(relayFamily(url));
         record(p);
         continue;
       }
@@ -1027,13 +1115,16 @@ export async function relayFetch(
     // 19-21s, which is the number this whole change is trying to remove.
     for (const c of extra) {
       if (outOfTime()) break;
+      if (spentFamilies.has(relayFamily(c)) && c !== extra[extra.length - 1]) continue;
       const p = await probeFor(c);
       if (p.kind === "ok") {
         const real = await attempt(c);
         record(real);
         if (real.kind === "ok") return markRelayUsed(real.res, real.url);
+        if (real.kind === "quota") spentFamilies.add(relayFamily(c));
         continue;
       }
+      if (p.kind === "quota") spentFamilies.add(relayFamily(c));
       record(p);
     }
   }
