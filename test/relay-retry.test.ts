@@ -1241,6 +1241,34 @@ test("the fleet is only declared exhausted when every address is spent", async (
   }
 });
 
+// kilo has THREE kinds of 429 and they need different penalties:
+//   - quota (FreeUsageLimitError / long Retry-After) -> park until the window
+//   - burst                                         -> 5 minutes
+//   - provider transient ("temporarily rate-limited upstream") -> SECONDS
+//
+// The third was misclassified as a burst and parked addresses for 5 minutes for a
+// window that closes in 9-17s (measured). Nine addresses sat penalised while healthy,
+// and later walks skipped them and burned their deadline on the rest.
+test("a provider transient 429 parks the address for seconds, not five minutes", async () => {
+  const { penaltyForTest } = await import("../src/relay/egress.js");
+  const transient = penaltyForTest(
+    new Response(null, { status: 429 }),
+    '{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"baidu/ernie-5.5-flash-preview:free is temporarily rate-limited upstream. Please retry"}}}',
+  );
+  assert.ok(
+    transient < 60_000,
+    `a provider transient must not be parked for minutes, got ${transient}ms`,
+  );
+  assert.ok(transient >= 5_000, `but it must be parked for a moment, got ${transient}ms`);
+
+  // A real quota rejection still gets the long park.
+  const quota = penaltyForTest(
+    new Response(null, { status: 429, headers: { "retry-after": "3600" } }),
+    '{"error":{"type":"FreeUsageLimitError"}}',
+  );
+  assert.ok(quota >= 10 * 60_000, `a quota 429 must park long, got ${quota}ms`);
+});
+
 test("a relay spent on production is still tried on the stage", async () => {
   // The quota bucket is per (egress IP, deployment). Production and the
   // STAGE are separate deployments with separate databases, so the SAME

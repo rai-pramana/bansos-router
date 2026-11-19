@@ -104,6 +104,15 @@ const PENALTY_MS = 5 * 60_000;
 // until the reset", not "this relay is broken". Honour the upstream Retry-After
 // so the relay is not re-probed for the rest of the window, but keep the window
 // bounded: the limit is dynamic and can recover earlier.
+// A provider-side transient 429 ("temporarily rate-limited upstream") closes in
+// seconds - measured 9-17s, p50 13s - so it must not be parked like a quota.
+//
+// 15s covers the measured window without keeping a healthy address out of the walk:
+// long enough that the same request does not retry it pointlessly, short enough that
+// the next turns use it again.
+const TRANSIENT_PENALTY_MS = 15_000;
+const TRANSIENT_UPSTREAM_429 = /temporarily rate-limited upstream|temporarily rate limited/i;
+
 const QUOTA_PENALTY_MIN_MS = 10 * 60_000;
 const QUOTA_PENALTY_MAX_MS = 6 * 60 * 60_000;
 const PREFER_MS = 2 * 60_000;
@@ -339,6 +348,28 @@ const RACE_WIDTH = 6;
 // Is this a free-tier quota rejection (as opposed to a burst rate limit)?
 // Both arrive as 429; only the quota one carries a long Retry-After or the
 // FreeUsageLimitError body.
+//
+// There is a THIRD kind, and it used to be misclassified:
+//
+//   "baidu/ernie-5.5-flash-preview:free is temporarily rate-limited upstream.
+//    Please retry"
+//
+// That is the PROVIDER (Baidu) throttling momentarily, not this address running out
+// of allowance. Measured 2026-11-19: such a window closes in 9-17s (p50 13s), and
+// during it ALL identities refuse together - two local IPs and six relay hosts - so
+// no amount of address rotation helps.
+//
+// It was falling into the burst branch and parking the address for PENALTY_MS (5
+// minutes) instead of seconds. Measured consequence: 9 addresses sat penalised for a
+// window that had already closed, so later walks skipped healthy relays and burned
+// their deadline knocking on the remaining ones - the 8-9s failures.
+//
+// A short, body-identified transient gets a SHORT penalty instead.
+/** Test/ops hook: the penalty this 429 would earn. */
+export function penaltyForTest(res: Response, bodyText: string): number {
+  return quotaPenaltyMs(res, bodyText);
+}
+
 function quotaPenaltyMs(res: Response, bodyText: string): number {
   const ra = res.headers.get("retry-after");
   let ms = 0;
@@ -346,6 +377,8 @@ function quotaPenaltyMs(res: Response, bodyText: string): number {
     const secs = Number.parseInt(ra.trim(), 10);
     if (Number.isFinite(secs) && secs > 0) ms = secs * 1000;
   }
+  // The provider throttled momentarily: neither a quota nor a per-address problem.
+  if (TRANSIENT_UPSTREAM_429.test(bodyText) && ms === 0) return TRANSIENT_PENALTY_MS;
   const quotaBody = /FreeUsageLimitError|Free usage limit reached/i.test(bodyText);
   if (!quotaBody && ms < QUOTA_PENALTY_MIN_MS) return PENALTY_MS;
   if (ms === 0) ms = QUOTA_PENALTY_MIN_MS;
