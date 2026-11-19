@@ -350,11 +350,25 @@ test("a per-address 429 is walked, not raced: only the address that answers is s
       },
     );
     assert.equal(res.status, 200);
+    // The first attempt carries the real body. After it is refused, the walk
+    // asks r2 with a TINY probe body (a refused attempt costs its upload, and a
+    // real turn is 300-890 KB), then sends the real body to r2.
     assert.deepEqual(
       calls.map((c) => c.url),
-      ["https://r1.example", "https://r2.example"],
+      ["https://r1.example", "https://r2.example", "https://r2.example"],
       "the walk must stop at the first address that answers",
     );
+    // The probe must be small and must still name the same model, otherwise it
+    // asks a different row than the real turn.
+    const probe = JSON.parse(String(calls[1]!.body)) as { model?: string; max_tokens?: number };
+    assert.equal(probe.model, "baidu/ernie-5.5-flash-preview:free");
+    assert.equal(probe.max_tokens, 1, "the probe must be the smallest possible body");
+    assert.ok(
+      String(calls[1]!.body).length < 200,
+      `probe body must be tiny, was ${String(calls[1]!.body).length} B`,
+    );
+    // And the real body still reaches the winner untouched.
+    assert.equal(String(calls[2]!.body), '{"model":"baidu/ernie-5.5-flash-preview:free"}');
   } finally {
     restore();
   }

@@ -150,6 +150,39 @@ const IP_BUCKET_TARGETS = new Set([
 // round-trips instead of the 50s a full 12-wide walk reached.
 const IP_BUCKET_WALK_ALTERNATES = 4;
 
+// Wall-clock ceiling for a walk that has already failed once.
+//
+// Counting candidates was not enough: each refused candidate cost seconds because
+// the upstream reads the whole body before answering 429, so five candidates still
+// produced 16-29s failures. The caller experiences a clock, not a count.
+const FAILED_WALK_DEADLINE_MS = 8_000;
+
+/**
+ * The smallest body that still asks the same question.
+ *
+ * A probe must reach the SAME (model, address) row as the real turn, so it keeps
+ * the model id and drops everything else. `max_tokens: 1` keeps the upstream's
+ * cost of ANSWERING negligible for the one address that says yes.
+ */
+function probeInit(init: RequestInit): RequestInit {
+  let model = "";
+  try {
+    const parsed = JSON.parse(String(init.body)) as { model?: unknown };
+    if (typeof parsed.model === "string") model = parsed.model;
+  } catch {
+    /* not JSON: fall through with no model, the probe is then not worth trying */
+  }
+  return {
+    ...init,
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "user", content: "." }],
+      max_tokens: 1,
+      stream: false,
+    }),
+  };
+}
+
 /** Is this upstream a keyless gateway that meters per egress address? */
 export function isIpBucketTarget(url: string | undefined): boolean {
   if (!url) return false;
@@ -695,10 +728,22 @@ export async function relayFetch(
     | { kind: "refusal"; url: string }
     | { kind: "transport"; url: string };
 
-  const attempt = async (url: string): Promise<Attempt> => {
+  const attempt = async (url: string, probe = false): Promise<Attempt> => {
     let res: Response;
     try {
-      res = await relayOnce(url, u, init, packed);
+      // A probe deliberately sends the SMALLEST possible body for the same model.
+      //
+      // The upstream reads the whole request before it answers 429, so a refused
+      // attempt costs (upload time on the wire), measured 2026-11-19 on one spent
+      // relay: 0.56s at 20 tokens, 0.79s at 5k, 1.72s at 77k, 3.27s at 227k.
+      // A sequential walk over real 300-890 KB turns therefore spends 16-29s
+      // before it either finds room or gives up - the failure mode that looks
+      // like "the model stopped being ready".
+      //
+      // Asking with a tiny body answers the only question the walk needs ("does
+      // this address still have room?") in ~0.6s. Once one says yes, the real
+      // body goes to THAT address.
+      res = await relayOnce(url, u, probe ? probeInit(init) : init, probe ? null : packed);
     } catch {
       // Transport failure (dead deployment, DNS, reset).
       return { kind: "transport", url };
@@ -725,6 +770,24 @@ export async function relayFetch(
     return res.status === 429
       ? { kind: "quota", url, res, text }
       : { kind: "retry", url, res, text };
+  };
+
+  // Ask a relay whether it has room, cheaply, without committing the real turn.
+  //
+  // A probe that ANSWERS is only evidence, never the answer itself: its response
+  // is discarded and the real body is then sent to the same address. Returning a
+  // probe response to the caller would hand back a 4-token completion as if it
+  // were the model's reply.
+  const probeFor = async (url: string): Promise<Attempt> => {
+    const a = await attempt(url, true);
+    if (a.kind === "ok") {
+      try {
+        await a.res.body?.cancel();
+      } catch {
+        /* already consumed */
+      }
+    }
+    return a;
   };
 
   let last: Response | null = null;
@@ -870,8 +933,34 @@ export async function relayFetch(
   } else {
     // Not a quota rejection: walk the rest one by one. Each step keeps the
     // old semantics, including the direct fallback when the fleet is exhausted.
+    //
+    // On a per-address gateway each step asks with a TINY body first: a refused
+    // attempt costs the upload of whatever it sent, and real turns are 300-890 KB
+    // (measured 3.27s to collect a 429 at 227k tokens vs 0.56s at 20). Probing
+    // answers "does this address have room?" in ~0.6s, and only the address that
+    // says yes is asked to carry the real body.
+    //
+    // The walk also runs under a hard deadline. A bounded candidate COUNT still
+    // produced 16-29s failures because each candidate cost seconds; what the
+    // caller experiences is the clock, so the clock is what gets bounded.
+    const probeWalk = IP_BUCKET_TARGETS.has(u.origin);
+    const deadline = Date.now() + FAILED_WALK_DEADLINE_MS;
     for (let i = 0; i < rest.length; i++) {
-      const a = await attempt(rest[i]!);
+      if (Date.now() > deadline) break;
+      const url = rest[i]!;
+      if (probeWalk) {
+        // Cheap room check, then hand the real body to an address that said yes.
+        const p = await probeFor(url);
+        if (p.kind === "ok") {
+          const real = await attempt(url);
+          record(real);
+          if (real.kind === "ok") return markRelayUsed(real.res, real.url);
+          continue;
+        }
+        record(p);
+        continue;
+      }
+      const a = await attempt(url);
       record(a);
       if (a.kind === "ok") return markRelayUsed(a.res, a.url);
       if (a.kind === "transport" || a.kind === "refusal") {
