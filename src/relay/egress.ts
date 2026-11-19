@@ -167,13 +167,13 @@ const IP_BUCKET_WALK_ALTERNATES = 4;
 // the upstream reads the whole body before answering 429, so five candidates still
 // produced 16-29s failures. The caller experiences a clock, not a count.
 //
-// 4s, not 8. Measured 2026-11-19 on a fully spent fleet: a probe to a refusing relay
-// costs ~0.6s (small body), so 4s still allows ~6 attempts after the first -
-// comfortably more than the 5 candidates a per-address walk uses, plus the extra
-// window. What 8s bought beyond that was only extra waiting on a fleet that was
-// going to refuse anyway; the caller cannot tell a slow turn from a broken one, so
-// the shorter ceiling is the better failure.
-const FAILED_WALK_DEADLINE_MS = 4_000;
+// 8s, and the 4s detour is why: a probe to a HEALTHY relay family costs 2.3-3.8s on
+// this host (measured over the 6 families), not the ~0.6s a refusal costs. A 4s
+// ceiling therefore covered only ONE candidate after a spent WARP attempt, and real
+// traffic started failing at 15:00 - after the 4s build went in and before it was
+// reverted. 8s covers two full candidates plus the extra window, which is the
+// smallest budget that still walks.
+const FAILED_WALK_DEADLINE_MS = 8_000;
 
 /**
  * Try the request through the WARP egress, and rotate its identity if that IP is
