@@ -366,6 +366,37 @@ const RACE_WIDTH = 6;
 // their deadline knocking on the remaining ones - the 8-9s failures.
 //
 // A short, body-identified transient gets a SHORT penalty instead.
+/**
+ * A fetch with an explicit ceiling.
+ *
+ * The walk's deadline only covers the walk. The direct fallback and the WARP attempt
+ * run AFTER it, so on a slow upstream they could take as long as the network allowed.
+ *
+ * Measured 2026-11-19: a request failed at 10.3s despite FAILED_WALK_DEADLINE_MS = 8s,
+    because the post-walk direct fetch had no clock of its own.
+ *
+ * Whatever remains of the walk budget is the right ceiling: it keeps the total bounded
+ * without shortening the walk.
+ */
+async function fetchBounded(
+  targetUrl: string,
+  init: RequestInit,
+  budgetMs: number,
+): Promise<Response> {
+  if (budgetMs <= 0) {
+    // No time left at all: answer with a synthetic 429 rather than another round trip.
+    return new Response(
+      JSON.stringify({ error: { message: "egress budget exhausted", type: "rate_limit_error" } }),
+      { status: 429, headers: { "content-type": "application/json" } },
+    );
+  }
+  const res = await fetch(targetUrl, {
+    ...init,
+    signal: init.signal ?? AbortSignal.timeout(budgetMs),
+  });
+  return res;
+}
+
 /** Test/ops hook: the penalty this 429 would earn. */
 export function penaltyForTest(res: Response, bodyText: string): number {
   return quotaPenaltyMs(res, bodyText);
@@ -975,6 +1006,9 @@ export async function relayFetch(
   // budget of their sum, and the caller sees the sum.
   const failDeadline = Date.now() + FAILED_WALK_DEADLINE_MS;
   const outOfTime = (): boolean => Date.now() > failDeadline;
+  // What is left of the walk budget, floored at zero. The post-walk fallbacks use it
+  // so the whole failure path - walk AND fallbacks - is bounded by one number.
+  const remainingWalkBudget = (): number => Math.max(0, failDeadline - Date.now());
 
   // Families that already answered a quota 429 during THIS request.
   //
@@ -1153,7 +1187,21 @@ export async function relayFetch(
   // The FIRST candidate goes alone: on a healthy fleet it is the one that
   // answers, and racing would spend a request from every other address's
   // budget for nothing.
-  const first = await attempt(candidates[0]!);
+  // The first attempt is bounded too. Without it a single slow or hung relay could
+  // consume the whole FAILED_WALK_DEADLINE_MS before the walk even started - the
+  // deadline would guard nothing on the request that needs it most.
+  //
+    // It reports `transport`, which is the honest shape: the relay did not answer in
+    // time, so it carries no Response and the walk continues to the next candidate.
+  let firstTimer: ReturnType<typeof setTimeout> | undefined;
+  const first = await Promise.race<Attempt>([
+    attempt(candidates[0]!).finally(() => {
+      if (firstTimer) clearTimeout(firstTimer);
+    }),
+    new Promise<Attempt>((resolve) => {
+      firstTimer = setTimeout(() => resolve({ kind: "transport", url: candidates[0]! }), FAILED_WALK_DEADLINE_MS);
+    }),
+  ]);
   record(first);
   // The first attempt's family counts too: it is the one that usually finds the
   // bucket spent, and the walk must not re-try its 160 siblings.
@@ -1345,8 +1393,16 @@ export async function relayFetch(
   // because the walk can also die from transport errors while every quota is fine.
   if (quotaHit) {
     try {
-      const direct = await fetch(targetUrl, init);
-      if (direct.status !== 429) return direct;
+      const direct = await fetchBounded(targetUrl, init, remainingWalkBudget());
+      if (direct.status !== 429) {
+        // The house IP served while the fleet refused: the strongest possible
+        // per-IP evidence, and the WARP rotator needs it. Without this stamp the
+        // rotator only saw RELAY successes, so on a session where the house IP was
+        // the one serving (measured 89% WARP, then relays, house rarely) it could
+        // refuse to rotate for lack of a signal it never looked at.
+        noteNonWarpServed();
+        return direct;
+      }
       await direct.body?.cancel();
     } catch {
       /* transport failure on the direct path: keep the relay's answer */
@@ -1358,7 +1414,7 @@ export async function relayFetch(
     const viaWarp = await warpAttempt(targetUrl, init, u, model);
     if (viaWarp) return viaWarp;
   }
-  const final = last ?? (await fetch(targetUrl, init));
+  const final = last ?? (await fetchBounded(targetUrl, init, remainingWalkBudget()));
   // Did the WHOLE fleet run out, or only the addresses this request happened
   // to try? The caller parks the model fleet-wide on a quota 429, so it must
   // know the difference: a 429 on 13 of 160 addresses is not exhaustion.

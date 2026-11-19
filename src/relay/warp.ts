@@ -24,6 +24,23 @@
  */
 import { spawn } from "node:child_process";
 
+/**
+ * Rotation logging.
+ *
+ * A rotation is the only action in this module that changes state outside the
+ * process, and it was silent: if `registration new` kept landing on the same IP, or
+ * if the tunnel took the full 8 tries, there was no trace to diagnose it from. Now
+ * every rotation prints one line to stderr, which the daemon captures in
+ * ~/.bansos/logs/bansosd.log.
+ */
+function rotationLog(msg: string): void {
+  try {
+    process.stderr.write(`[bansosd] warp: ${msg}\n`);
+  } catch {
+    /* stderr gone: never let logging break a request */
+  }
+}
+
 /** Where the WARP client exposes its local HTTP proxy (Mode: WarpProxy). */
 export const WARP_PROXY_URL = process.env.BANSOS_WARP_PROXY ?? "http://127.0.0.1:40000";
 
@@ -107,21 +124,42 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
       child.on("error", () => resolve(false));
     });
 
+  // Record the old address: a "rotation" that hands back the SAME IP is not a
+  // rotation, and reporting success would hide that the caller still has no room.
+  // Measured 2026-11-19: disconnect/connect keeps the IP, and occasionally a fresh
+  // registration lands on the same one.
+  const before = await warpEgressIp();
+
   const removed = await run(["registration", "delete"], 30_000);
-  if (!removed) return { ok: false, ms: Date.now() - t0 };
-  if (!(await run(["registration", "new"], 60_000))) return { ok: false, ms: Date.now() - t0 };
+  if (!removed) {
+    rotationLog(`registration delete failed (was ${before ?? "unknown"})`);
+    return { ok: false, ms: Date.now() - t0 };
+  }
+  if (!(await run(["registration", "new"], 60_000))) {
+    rotationLog(`registration new failed (was ${before ?? "unknown"})`);
+    return { ok: false, ms: Date.now() - t0 };
+  }
   await run(["connect"], 30_000);
+
   // The tunnel needs a moment before the proxy forwards.
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     await new Promise((r) => setTimeout(r, 2_000));
     const ip = await warpEgressIp();
-    if (ip) {
-      resetWarpCache();
-      return { ok: true, ip, ms: Date.now() - t0 };
-    }
+    if (!ip) continue;
+    if (before && ip === before) continue; // same address: keep waiting
+    resetWarpCache();
+    rotationLog(`rotated ${before ?? "?"} -> ${ip} in ${Date.now() - t0}ms`);
+    return { ok: true, ip, ms: Date.now() - t0 };
   }
   resetWarpCache();
-  return { ok: false, ms: Date.now() - t0 };
+  // A new registration that produced the same IP is a FAILED rotation, not a silent
+  // success: the caller must know its bucket did not change.
+  rotationLog(
+    before
+      ? `rotation produced the SAME ip ${before} - bucket unchanged`
+      : "rotation never produced an egress ip",
+  );
+  return { ok: false, ip: before ?? undefined, ms: Date.now() - t0 };
 }
 
 /**
@@ -244,7 +282,13 @@ export function rotateWarpInBackground(): void {
   // And a pool-wide throttle is not a spent IP either: if no other identity has
   // served this origin recently, a fresh WARP IP was measured answering 429 too, so
   // rotating would spend a registration and change nothing.
-  if (!otherIdentityHealthy()) return;
+  if (!otherIdentityHealthy()) {
+    rotationLog(
+      `skipped: pool-wide window (strikes=${_strikes}, no other identity served this origin in ${OTHER_OK_WINDOW_MS / 1000}s)`,
+    );
+    _strikes = 0;
+    return;
+  }
   _strikes = 0;
   if (now - _lastRotate < ROTATE_COOLDOWN_MS) return;
   _lastRotate = Date.now();
