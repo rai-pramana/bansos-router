@@ -228,8 +228,15 @@ async function warpAttempt(
     return markRelayUsed(res, WARP_IDENTITY_LABEL);
   };
 
+  // The WARP attempt runs BEFORE the walk clock is created (line order below), so
+  // it has no deadline of its own and a slow Cloudflare edge could take as long as
+  // the network allowed. Measured 2026-11-19 21:55:51: durationMs=11243 on a path
+  // documented as 8s, with the extra 3s coming from here rather than the walk.
+  // Bounded by the same budget, and disarmed on header arrival so a real answer is
+  // never cut off mid-stream.
   const proxied = (): Promise<Response> =>
-    fetch(targetUrl, { ...init, proxy: WARP_PROXY_URL } as RequestInit & { proxy: string });
+    fetchWithWalkDeadline(targetUrl, { ...init, proxy: WARP_PROXY_URL } as RequestInit & { proxy: string },
+      FAILED_WALK_DEADLINE_MS);
 
   try {
     const res = await proxied();
@@ -479,11 +486,53 @@ async function fetchBounded(
       { status: 429, headers: { "content-type": "application/json" } },
     );
   }
-  const res = await fetch(targetUrl, {
-    ...init,
-    signal: init.signal ?? AbortSignal.timeout(budgetMs),
-  });
-  return res;
+  // BOTH signals, not one. `??` used to pick `init.signal` and throw the budget
+  // away whenever the caller supplied one — and the daemon always does: it passes
+  // a 90 s HEADERS deadline (chatCtl). So the post-walk fallback fetched with a
+  // 90 s ceiling while the walk had been capped at 8 s, which is where the
+  // 9.5-12.7 s tails on a documented 8 s path came from (measured 2026-11-19,
+  // 21:40-21:41). The budget must win even when a caller signal exists; the caller
+  // signal is only an additional way to abort.
+  return fetchWithWalkDeadline(targetUrl, init, budgetMs);
+}
+
+/**
+ * Fetch with a deadline that bounds the RESPONSE HEADERS, then stops ticking.
+ *
+ * AbortSignal.timeout() keeps running after the fetch resolves, so a generation
+ * that streams longer than the walk budget would be killed mid-answer — the same
+ * truncation the daemon's own chatCtl was built to avoid (measured there: a
+ * 1000-word answer cut at 90.009 s, 383 words, no [DONE]). A deadline that guards
+ * "did this relay answer at all" must not also be the body's lifespan.
+ *
+ * The caller's signal is chained for the whole life of the stream (client aborts
+ * must still work); only the budget timer is disarmed on header arrival.
+ */
+async function fetchWithWalkDeadline(
+  targetUrl: string,
+  init: RequestInit,
+  budgetMs: number,
+): Promise<Response> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), budgetMs);
+  const caller = init.signal;
+  const onCallerAbort = () => deadline.abort();
+  if (caller) {
+    if (caller.aborted) deadline.abort();
+    else caller.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  try {
+    const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
+    return await fetch(targetUrl, { ...init, signal });
+  } finally {
+    // Headers are in (or the attempt failed). The budget has done its job: from
+    // here the body belongs to the caller's stream and its own deadline.
+    clearTimeout(timer);
+    // Detach from the caller's signal too. The daemon shares ONE chatCtl across
+    // every candidate of a walk, so a listener per attempt would pile up on it
+    // (13 candidates = 13 listeners on one signal).
+    caller?.removeEventListener("abort", onCallerAbort);
+  }
 }
 
 /** Test/ops hook: the penalty this 429 would earn. */
@@ -1154,9 +1203,31 @@ export async function relayFetch(
       // the opencode deployments read the request frame (tools, `<env>`, stream),
       // a keyless gateway reads only the model. `spread` is exactly that
       // distinction, and it is already computed above.
-      res = await relayOnce(url, u, probe ? probeInit(init, spread) : init, probe ? null : packed);
+      //
+      // The attempt is BOUNDED by what is left of the walk clock. The deadline
+      // above is checked BEFORE each candidate, which is not the same thing as
+      // bounding the attempt itself: a candidate started at 7.9s was allowed to
+      // run its full upload and then answer, so the caller saw 9.5-12.7s for a
+      // path documented as 8s (measured 2026-11-19, 21:40-21:41, on a 200 KB
+      // body). The clock and the count were consistent; the un-bounded in-flight
+      // attempt was the part that escaped both.
+      const attemptInit = probe ? probeInit(init, spread) : init;
+      // Disarmed on header arrival: the budget decides whether this candidate
+      // ANSWERS, not how long its body may stream. See fetchWithWalkDeadline.
+      const budgetCtl = new AbortController();
+      const budgetTimer = setTimeout(() => budgetCtl.abort(), remainingWalkBudget());
+      const attemptSignal = attemptInit.signal
+        ? AbortSignal.any([attemptInit.signal, budgetCtl.signal])
+        : budgetCtl.signal;
+      try {
+        res = await relayOnce(url, u, { ...attemptInit, signal: attemptSignal }, probe ? null : packed);
+      } finally {
+        clearTimeout(budgetTimer);
+      }
     } catch {
-      // Transport failure (dead deployment, DNS, reset).
+      // Transport failure (dead deployment, DNS, reset). A deadline that fired is
+      // reported as `transport`, which is the honest shape: no Response exists, so
+      // there is nothing to hand back and the walk continues.
       _inflight.set(url, Math.max(0, (_inflight.get(url) ?? 1) - 1));
       return { kind: "transport", url };
     }
