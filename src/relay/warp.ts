@@ -141,31 +141,86 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
   }
   await run(["connect"], 30_000);
 
-  // The tunnel needs a moment before the proxy forwards.
-  for (let i = 0; i < 8; i++) {
-    await new Promise((r) => setTimeout(r, 2_000));
+  // Poll for the new address, on a CLOCK rather than a fixed number of attempts.
+  //
+  // Two earlier versions both overshot because they counted iterations. A full 2s sleep
+  // quantised every rotation to 2s steps (16s worst case, blowing the 8s walk deadline).
+  // Shortening the sleep to 250ms did not fix it either, because each `warpEgressIp()`
+  // call costs ~1s of its own - measured 2026-11-19, 1.29s per iteration - so 32
+  // iterations was a 41s worst case and a real rotation still took 6.4s.
+  //
+  // Poll until a deadline instead: cheap when the tunnel is already up, and bounded
+  // regardless of how slow one lookup is.
+  //
+  // How long to wait for the tunnel to come back, measured rather than guessed.
+  //
+  //   ~6.2s  a successful rotation, end to end (delete 2.1 + new 1.4 + tunnel 2.7)
+  //   ~7.0s  the tunnel answering, measured by polling every 250ms from the code path
+  //   ~8.0s  `warp-cli status` finally reporting Connected (manual run)
+  //   ~9.9s  one attempt that failed with a 6s budget and a second at 20s, both taken
+  //          immediately after another rotation (see the cooldown note below)
+  //
+  // So the ceiling has to sit above the observed worst case, not on it. 30s is used
+  // because rotation runs in the BACKGROUND (60s cooldown, never inline with a request):
+  // a longer wait costs nothing to a caller, whereas a premature "failed" leaves the
+  // caller on a spent IP until the next cooldown tick.
+  //
+  // The 20s attempts that failed were NOT the tunnel being broken: `warp-cli status`
+  // was Connected and the proxy answered within 1.75s right after. They were back-to-back
+  // rotations inside the cooldown, where Cloudflare's own registration path slows down -
+  // which is exactly why the cooldown exists and why this budget must be generous.
+  //
+  // Note the earlier bug this replaces: a 6s budget expired before the address was ever
+  // observable, and the failure was reported as "SAME ip" - wrong twice over, because it
+  // was not the same address, it was NO answer yet.
+  const POLL_BUDGET_MS = 30_000;
+  const pollUntil = Date.now() + POLL_BUDGET_MS;
+  let sawNoAddress = false;
+  while (Date.now() < pollUntil) {
     const ip = await warpEgressIp();
-    if (!ip) continue;
-    if (before && ip === before) continue; // same address: keep waiting
-    resetWarpCache();
-    rotationLog(`rotated ${before ?? "?"} -> ${ip} in ${Date.now() - t0}ms`);
-    return { ok: true, ip, ms: Date.now() - t0 };
+    if (!ip) {
+      sawNoAddress = true;
+    } else if (!before || ip !== before) {
+      resetWarpCache();
+      rotationLog(`rotated ${before ?? "?"} -> ${ip} in ${Date.now() - t0}ms`);
+      return { ok: true, ip, ms: Date.now() - t0 };
+    }
+    // Same address so far (or no answer yet): wait a moment, never past the budget.
+    const left = pollUntil - Date.now();
+    if (left > 0) await new Promise((r) => setTimeout(r, Math.min(250, left)));
   }
   resetWarpCache();
   // A new registration that produced the same IP is a FAILED rotation, not a silent
   // success: the caller must know its bucket did not change.
+  //
+  // Report WHICH failure it was. "tunnel never came back" and "came back on the same
+  // address" need different responses - the first is a WARP problem, the second is a
+  // small Cloudflare address pool - and collapsing them into one message is how the
+  // 6s-vs-12s bug above stayed hidden.
   rotationLog(
-    before
-      ? `rotation produced the SAME ip ${before} - bucket unchanged`
-      : "rotation never produced an egress ip",
+    sawNoAddress
+      ? `tunnel never answered within ${POLL_BUDGET_MS}ms (was ${before ?? "?"})`
+      : before
+        ? `rotation produced the SAME ip ${before} - bucket unchanged`
+        : "rotation never produced an egress ip",
   );
   return { ok: false, ip: before ?? undefined, ms: Date.now() - t0 };
 }
 
 /**
- * Rotations are rate-limited: each one costs ~9s of `warp-cli` work and a new
+ * Rotations are rate-limited: each one costs ~3.4s of `warp-cli` work and a new
  * registration with Cloudflare. One per minute is far more than a session needs
  * (an IP carries ~7M tokens) while keeping a 429 storm from hammering the client.
+ *
+ * But the cooldown is not the real limit here. Measured 2026-11-19: three consecutive
+ * registrations on this host handed back only THREE distinct addresses
+ * (104.28.215.129, .130, .247.129) - and a fourth returned to a previous one. Cloudflare
+ * draws from a small per-region pool, so "rotate" often means "come back to the same
+ * address", which cannot help a per-IP bucket.
+ *
+ * That is why the rotation refuses a same-IP result (see `rotateWarpIdentity`) and logs
+ * the pool-wide verdict: when the pool is dry, rotation is not the answer and waiting
+ * for the window to reopen is. Rotating repeatedly would spend 3.4s each for nothing.
  */
 const ROTATE_COOLDOWN_MS = 60_000;
 
