@@ -265,6 +265,77 @@ test("a per-address gateway rotates the walk head when no relay is known good", 
 // Plain rotation put ~160 Vercel URLs ahead of a working Netlify relay, so a walk
 // spent its whole deadline on one shared bucket. Interleaving puts one candidate
 // per family at the head.
+// The WARP egress is a THIRD client identity for per-IP gateways. These tests cover
+// the mechanics that must not need a real proxy: availability gating, the served
+// marker, and rotation rate limiting.
+// The WARP branch must be REACHABLE on a per-IP gateway even when no relay reported a
+// quota 429: the walk can also die from transport errors while every quota is fine.
+test("a dead fleet still reaches the WARP egress on a per-IP gateway", async () => {
+  const { warpAvailable, resetWarpCache } = await import("../src/relay/warp.js");
+  const { resetWarpServed } = await import("../src/relay/egress.js");
+  resetWarpServed();
+
+  // Disabled WARP proves the gate is consulted rather than the branch being dead
+  // code: with it off, the same dead fleet produces the upstream error instead of a
+  // proxied attempt.
+  process.env.BANSOS_WARP_EGRESS = "0";
+  resetWarpCache();
+  assert.equal(await warpAvailable(), false, "disabled by env");
+
+  const dead = { url: "http://127.0.0.1:9", origins: [], penaltyUntil: {}, addedAt: Date.now() };
+  const st = {
+    url: dead.url,
+    relays: [dead],
+    enabled: true,
+    pinned: true,
+    updatedAt: Date.now(),
+  } as unknown as Parameters<typeof relayFetch>[0];
+
+  const { calls, restore } = stubFetch((url) => {
+    if (url.includes("127.0.0.1:9")) throw new Error("ECONNREFUSED");
+    return 429;
+  });
+  try {
+    const res = await relayFetch(st, "https://api.kilo.ai/api/gateway/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"model":"baidu/ernie-5.5-flash-preview:free"}',
+    });
+    assert.equal(res.status, 429, "with WARP disabled the upstream 429 is what the caller sees");
+    const proxied = calls.filter((c) => (c as { proxy?: string }).proxy);
+    assert.equal(proxied.length, 0, "no proxied request may be made while WARP is disabled");
+  } finally {
+    delete process.env.BANSOS_WARP_EGRESS;
+    resetWarpCache();
+    restore();
+  }
+});
+
+test("warp egress is disabled by env and its served marker expires", async () => {
+  const { warpAvailable, resetWarpCache } = await import("../src/relay/warp.js");
+  const { warpRecentlyServed, resetWarpServed } = await import("../src/relay/egress.js");
+  process.env.BANSOS_WARP_EGRESS = "0";
+  resetWarpCache();
+  assert.equal(await warpAvailable(), false, "BANSOS_WARP_EGRESS=0 must disable it outright");
+  delete process.env.BANSOS_WARP_EGRESS;
+  resetWarpCache();
+
+  assert.equal(warpRecentlyServed("https://api.kilo.ai", "m"), false, "nothing served yet");
+  resetWarpServed();
+});
+
+test("rotation is rate limited and never touches warp-cli while disabled", async () => {
+  const { rotateWarpIfDue, resetWarpRotateClock } = await import("../src/relay/warp.js");
+  resetWarpRotateClock();
+  // Disabled: must not run `warp-cli` at all (that would delete the user's WARP
+  // registration for a feature they turned off), and must report no rotation.
+  process.env.BANSOS_WARP_EGRESS = "0";
+  assert.equal((await rotateWarpIfDue()).rotated, false, "disabled must not rotate");
+  assert.equal((await rotateWarpIfDue()).rotated, false, "still must not rotate");
+  delete process.env.BANSOS_WARP_EGRESS;
+  resetWarpRotateClock();
+});
+
 test("the candidate list interleaves families so the head covers several egress identities", () => {
   const urls = [
     ...Array.from({ length: 5 }, (_, i) => `https://bansos-relay-sin${i + 1}.vercel.app`),

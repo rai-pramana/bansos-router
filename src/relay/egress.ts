@@ -4,6 +4,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { BANSOS_DIR, RELAY_STATE_FILE, readJson, writeJsonAtomic } from "../daemon/state";
+import { WARP_PROXY_URL, warpAvailable, rotateWarpIfDue } from "./warp.js";
 
 // only known keyless upstream origins may be targeted via the relay; each entry must equal an upstream chatUrl origin
 // must match each upstream's base-URL origin: LLM7_BASE_URL is
@@ -160,6 +161,83 @@ const IP_BUCKET_WALK_ALTERNATES = 4;
 // the upstream reads the whole body before answering 429, so five candidates still
 // produced 16-29s failures. The caller experiences a clock, not a count.
 const FAILED_WALK_DEADLINE_MS = 8_000;
+
+/**
+ * Try the request through the WARP egress, and rotate its identity if that IP is
+ * spent too.
+ *
+ * Returns the upstream Response when WARP served it, or null when WARP is not
+ * available / produced nothing better than a 429. The caller keeps its own answer
+ * in that case, so a missing WARP never turns into a fabricated reply.
+ *
+ * Costs on the happy path: one cached availability check (60s TTL) and then a
+ * single proxied request. Rotation is the expensive branch (~9s) and is
+ * rate-limited to once a minute, because one IP carries ~7M tokens of kilo quota.
+ */
+async function warpAttempt(
+  targetUrl: string,
+  init: RequestInit,
+  u: URL,
+  model: string | undefined,
+): Promise<Response | null> {
+  if (!(await warpAvailable())) return null;
+
+  const proxied = (): Promise<Response> =>
+    fetch(targetUrl, { ...init, proxy: WARP_PROXY_URL } as RequestInit & { proxy: string });
+
+  try {
+    const res = await proxied();
+    if (res.status !== 429) {
+      // Not a quota verdict: hand it back, the caller counts it as served.
+      signalWarpServed(u.origin, model);
+      return res;
+    }
+    await res.body?.cancel();
+  } catch {
+    return null; // proxy down mid-request: keep the relay's answer
+  }
+
+  // This WARP IP is spent for this row. A fresh registration is a fresh IP and a
+  // fresh bucket - that is the whole mechanism - so rotate once and retry.
+  const rotated = await rotateWarpIfDue();
+  if (!rotated.rotated) return null;
+  try {
+    const retry = await proxied();
+    if (retry.status !== 429) {
+      signalWarpServed(u.origin, model);
+      return retry;
+    }
+    await retry.body?.cancel();
+  } catch {
+    /* keep the relay's answer */
+  }
+  return null;
+}
+
+/**
+ * Mark that a WARP IP is carrying traffic for this (origin, model).
+ *
+ * Not an optimisation: it records that the freshest identity available for this
+ * row is the WARP address, so a later request can go straight there instead of
+ * paying a full failed walk first.
+ */
+const _warpServed = new Map<string, number>();
+const WARP_SERVED_MS = 10 * 60_000;
+
+function signalWarpServed(origin: string, model: string | undefined): void {
+  _warpServed.set(`${origin}|${model ?? ""}`, Date.now() + WARP_SERVED_MS);
+}
+
+/** Is WARP known to have served this row recently? */
+export function warpRecentlyServed(origin: string, model?: string): boolean {
+  const until = _warpServed.get(`${origin}|${model ?? ""}`);
+  return !!until && until > Date.now();
+}
+
+/** Test/ops hook. */
+export function resetWarpServed(): void {
+  _warpServed.clear();
+}
 
 /**
  * The smallest body that still asks the same question.
@@ -800,6 +878,17 @@ export async function relayFetch(
   // address, which is a different client identity with its own allowance.
   if (candidates.length === 0) {
     const res = await fetch(targetUrl, init);
+    // This machine's address is spent too, so on a per-IP gateway there is still a
+    // THIRD identity left. Checking it here matters: this branch is reached exactly
+    // when the daemon believes the whole fleet is out, which is the case most worth
+    // rescuing - and it returns early, so without this the WARP path below would
+    // never run when it is needed most (measured 2026-11-19: fleet marked spent +
+    // house IP 429 answered 429 in 0.4s while a WARP IP was fresh).
+    if (IP_BUCKET_TARGETS.has(u.origin)) {
+      if (res.status === 429) await res.body?.cancel();
+      const viaWarp = await warpAttempt(targetUrl, init, u, model);
+      if (viaWarp) return viaWarp;
+    }
     // The fleet is spent for this model (every relay carries a live penalty),
     // so the verdict still has to travel to the daemon - otherwise the model
     // would never be parked and every request would keep paying for a direct
@@ -997,6 +1086,22 @@ export async function relayFetch(
   }
   if (first.kind === "ok") return markRelayUsed(first.res, first.url);
 
+  // WARP already proved it can serve this row: go straight there instead of
+  // paying a walk we can predict.
+  //
+  // The walk is bounded but not free - it probes candidate after candidate and the
+  // caller waits. When a quota 429 on the FIRST candidate follows a recent WARP
+  // serve for the same (origin, model), the freshest identity is known and the
+  // fleet is known to be refusing, so retrying the fleet first only buys latency.
+  if (
+    first.kind === "quota" &&
+    IP_BUCKET_TARGETS.has(u.origin) &&
+    warpRecentlyServed(u.origin, model)
+  ) {
+    const viaWarp = await warpAttempt(targetUrl, init, u, model);
+    if (viaWarp) return viaWarp;
+  }
+
   // A QUOTA 429 means the fleet may be spent, so the REST of the candidates can
   // be raced instead of walked one by one.
   //
@@ -1128,9 +1233,19 @@ export async function relayFetch(
       record(p);
     }
   }
-  // The fleet could not serve it and the reason was a spent allowance. The local
-  // address is a SEPARATE client identity (its own bucket), so it is worth one
-  // more request before the caller sees the quota error.
+  // Every relay failed. Two ways out remain before the caller sees the error, and
+  // both are a DIFFERENT client identity:
+  //
+  //   1. this machine's own address (its own bucket), and
+  //   2. the WARP egress (a third IP, and a fresh registration is a fourth).
+  //
+  // kilo meters per egress IP (measured 2026-11-19: the house IP answered 429 while
+  // a WARP IP answered 200 in the same second), so both are real capacity.
+  //
+  // The direct fetch is gated on `quotaHit` - a relay that answered `transport` or
+  // `refusal` says nothing about a quota, so paying a direct round-trip would be
+  // guesswork. The WARP fallback is reached on ANY failure on a per-IP gateway,
+  // because the walk can also die from transport errors while every quota is fine.
   if (quotaHit) {
     try {
       const direct = await fetch(targetUrl, init);
@@ -1139,6 +1254,10 @@ export async function relayFetch(
     } catch {
       /* transport failure on the direct path: keep the relay's answer */
     }
+  }
+  if (IP_BUCKET_TARGETS.has(u.origin)) {
+    const viaWarp = await warpAttempt(targetUrl, init, u, model);
+    if (viaWarp) return viaWarp;
   }
   const final = last ?? (await fetch(targetUrl, init));
   // Did the WHOLE fleet run out, or only the addresses this request happened
