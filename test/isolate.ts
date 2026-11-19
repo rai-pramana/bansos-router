@@ -26,6 +26,13 @@ if (process.env.BANSOS_WARP_EGRESS === undefined) process.env.BANSOS_WARP_EGRESS
 // the order itself set this explicitly.
 if (process.env.BANSOS_EGRESS_ORDER === undefined) process.env.BANSOS_EGRESS_ORDER = "relay-first";
 
+// The failed-walk deadline is a CLOCK, so it measures the machine too: under CPU load
+// the same eight seconds expire before the same stubbed work is done, which made the
+// relay tests flake (measured 2026-11-19: 4 failures while four busy loops ran, 0
+// without). The stub answers instantly, so a generous ceiling changes no test outcome -
+// it only stops a busy machine from deciding whether the suite passes.
+if (process.env.BANSOS_WALK_DEADLINE_MS === undefined) process.env.BANSOS_WALK_DEADLINE_MS = "60000";
+
 if (!process.env.BANSOS_DIR) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bansos-test-"));
     process.env.BANSOS_DIR = dir;

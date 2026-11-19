@@ -15,6 +15,7 @@ import {
   FLEET_EXHAUSTED_HEADER,
   RELAY_USED_HEADER,
   isIpBucketTarget,
+  isPerAddressMetered,
   type RelayState,
 } from "../src/relay/egress";
 
@@ -128,11 +129,35 @@ test("isIpBucketTarget recognises the keyless per-address gateways only", () => 
   assert.equal(isIpBucketTarget("https://api.kilo.ai/api/gateway/chat/completions"), true);
   assert.equal(isIpBucketTarget("https://api.llm7.io/v1/chat/completions"), true);
   assert.equal(isIpBucketTarget("https://api.beatapi.io/v1/chat/completions"), true);
-  // opencode's limiter is fleet-wide and has its own exhausted-window handling
+  // opencode's rows are DEEP (a realistic turn is one request), so it is not
+  // part of the shallow-row walk policy. That is a walk decision only - see
+  // isPerAddressMetered below, where it DOES belong.
   assert.equal(isIpBucketTarget("https://opencode.ai/inference/v1/chat/completions"), false);
   assert.equal(isIpBucketTarget("https://dev.opencode.ai/inference/v1/chat/completions"), false);
   assert.equal(isIpBucketTarget(undefined), false);
   assert.equal(isIpBucketTarget("not a url"), false);
+});
+
+// The park-length predicate is WIDER than the walk predicate, and the difference
+// is the whole point: both opencode deployments meter per (egress address, model
+// row) - their limiter keys the row on x-real-ip, which the fleet strips so the
+// relay's own address lands there - but their rows are deep, so they are not in
+// the shallow-row walk set.
+//
+// Measured 2026-11-19: zen production returned 429 on a walk while another relay
+// answered 200 for the SAME model in the same minute. Reading that 429 as a model
+// verdict parked the model for the upstream's 12h Retry-After and turned one spent
+// address into a dead model for the rest of the day.
+test("isPerAddressMetered covers the opencode deployments the walk predicate excludes", () => {
+  assert.equal(isPerAddressMetered("https://opencode.ai/inference/openai/v1/chat/completions"), true);
+  assert.equal(isPerAddressMetered("https://dev.opencode.ai/inference/openai/v1/chat/completions"), true);
+  assert.equal(isPerAddressMetered("https://api.kilo.ai/api/gateway/chat/completions"), true);
+  assert.equal(isPerAddressMetered("https://api.llm7.io/v1/chat/completions"), true);
+  assert.equal(isPerAddressMetered("https://api.beatapi.io/v1/chat/completions"), true);
+  // A global limiter keeps the upstream's own Retry-After.
+  assert.equal(isPerAddressMetered("https://api.openai.com/v1/chat/completions"), false);
+  assert.equal(isPerAddressMetered(undefined), false);
+  assert.equal(isPerAddressMetered("not a url"), false);
 });
 
 // _preferred is a telemetry signal with a 2-minute life (it must not claim the
@@ -1648,5 +1673,162 @@ test("a stale ranking is ignored rather than trusted", async () => {
     restore();
     process.env.BANSOS_RELAY_RANK = NO_RANK;
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// A probe must be ACCEPTED by the gate it is probing. The zen free tier reads the
+// request SHAPE, not only the model: measured 2026-11-19 through one relay, same
+// minute, on dev.opencode.ai (which had room) -
+//
+//   {model, messages:[user "."], max_tokens:1, stream:false}                         429
+//   {model, messages:[user "hi"], max_tokens:3, stream:true, tools:[{name:"read"}]}   200
+//
+// so a hand-rolled probe body reads as "this address is spent" - the exact false
+// negative a probe exists to prevent. The probe is therefore derived from the body
+// the daemon already transformed: keep the frame (tools, tool_choice, the system
+// message carrying <env>, stream), shrink only the conversation.
+//
+// Probing is gated on EVIDENCE (PROBE_EVIDENCE_BAR distinct refusals), so these
+// tests earn that evidence first - which is itself the contract: the probe tax is
+// never paid on a fleet nobody has seen refuse.
+async function warmSpentEvidence(target: string, model: string, relays: string[], rounds: number): Promise<void> {
+  const { restore } = stubFetch(() => 429, () => ({ "retry-after": "43200" }));
+  try {
+    for (let i = 0; i < rounds; i++) {
+      await relayFetch(state(relays[0]!, relays.slice(1)), target, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: "." }] }),
+      });
+    }
+  } finally {
+    restore();
+  }
+}
+
+test("the zen probe keeps the shape the gate reads and shrinks only the payload", async () => {
+    // Larger than one walk (1 + MAX_SPREAD_ALTERNATES = 13): the warm-up marks the
+  // addresses it touches, and a fleet that is entirely marked would take the
+  // "everything spent" branch instead of walking with probes.
+  const fleet = Array.from({ length: 30 }, (_, i) => `https://z${i + 1}.example`);
+  const target = "https://opencode.ai/inference/openai/v1/chat/completions";
+  await warmSpentEvidence(target, "deepseek-v4.1-flash-free", fleet, 1);
+
+  const system = "agent instructions ".repeat(2000) + "\n<env>\nWorking directory: /tmp\n</env>";
+  const body = JSON.stringify({
+    model: "deepseek-v4.1-flash-free",
+    stream: true,
+    tools: [{ type: "function", function: { name: "read", parameters: {} } }],
+    tool_choice: "auto",
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: "x".repeat(300_000) },
+    ],
+  });
+  const { calls, restore } = stubFetch(() => 429, () => ({ "retry-after": "43200" }));
+  try {
+    await relayFetch(state(fleet[0]!, fleet.slice(1)), target, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    const bodies = relayCalls(calls).map((c) => String(c.body ?? ""));
+    const probes = bodies.filter((b) => b.length < body.length / 2);
+    assert.ok(probes.length > 0, `expected probes after the first refusal, sizes: ${bodies.map((b) => b.length).join(",")}`);
+    const p = JSON.parse(probes[0]!) as Record<string, unknown>;
+    const toolNames = ((p.tools ?? []) as Array<{ function?: { name?: string } }>).map((t) => t.function?.name);
+    assert.deepEqual(toolNames, ["read"], "the probe must carry the gate's tool vocabulary");
+    assert.equal(p.stream, true, "the gate refuses stream:false");
+    assert.equal(p.tool_choice, "auto", "tool_choice travels with the tools");
+    const msgs = p.messages as Array<{ role: string; content: string }>;
+    assert.equal(msgs[0]!.role, "system");
+    assert.ok(msgs[0]!.content.includes("</env>"), "the <env> marker is what identifies an OpenCode client");
+    assert.equal(msgs.length, 2, "system + the single probe turn");
+    assert.equal(msgs[1]!.content, ".");
+    assert.equal(p.max_tokens, 1, "the probe must stay cheap to ANSWER");
+    assert.ok(probes[0]!.length < 6_000, `probe must be tiny, was ${probes[0]!.length} B`);
+    assert.ok(probes[0]!.length < body.length / 20, "probe must be much smaller than the turn");
+  } finally {
+    restore();
+  }
+});
+
+// The same rule on the responses wire: `input`/`instructions` instead of
+// `messages`, and max_output_tokens instead of max_tokens.
+test("the probe follows the responses wire without dropping the gate's shape", async () => {
+    const fleet = Array.from({ length: 30 }, (_, i) => `https://w${i + 1}.example`);
+  const target = "https://dev.opencode.ai/inference/openai/v1/responses";
+  await warmSpentEvidence(target, "muse-spark-1.3-contributor-free", fleet, 1);
+
+  const body = JSON.stringify({
+    model: "muse-spark-1.3-contributor-free",
+    stream: true,
+    tools: [{ type: "function", name: "read", parameters: {} }],
+    instructions: "sys ".repeat(4000) + "<env>\nWorking directory: /tmp\n</env>",
+    input: [{ role: "user", content: "x".repeat(200_000) }],
+  });
+  const { calls, restore } = stubFetch(() => 429, () => ({ "retry-after": "43200" }));
+  try {
+    await relayFetch(state(fleet[0]!, fleet.slice(1)), target, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    const probes = relayCalls(calls)
+      .map((c) => String(c.body ?? ""))
+      .filter((b) => b.length < body.length / 2);
+    assert.ok(probes.length > 0, "the responses wire must be probed too");
+    const p = JSON.parse(probes[0]!) as Record<string, unknown>;
+    assert.equal(p.max_output_tokens, 1);
+    assert.equal(p.max_tokens, undefined, "a responses body must not carry max_tokens");
+    assert.equal(p.stream, true);
+    assert.ok(Array.isArray(p.tools) && (p.tools as unknown[]).length === 1);
+    assert.ok(String(p.instructions).includes("</env>"));
+    assert.deepEqual(p.input, [{ role: "user", content: "." }]);
+  } finally {
+    restore();
+  }
+});
+
+// The family skip is a claim about the BUCKET, and on zen production the claim was
+// measured false: probing ten relays in one minute produced four DISTINCT egress
+// addresses answering 200 for the same model while their siblings refused, and the
+// set changed again minutes later. A shared family bucket there is a throttle
+// window, not a bucket, so skipping the rest of the family trades a real answer for
+// a guess.
+//
+// The skip is fed by spentFamilies, which is only populated once the probe walk is
+// running, so the evidence has to be earned first - otherwise this test would pass
+// without exercising the code path at all.
+test("a spent Vercel sibling does not block the rest of its family on zen production", async () => {
+  // The evidence is earned on a SEPARATE fleet: warm-up marks every address it
+  // touches as spent for the row, and a marked address is filtered out of the walk
+  // entirely - which would make this test pass without exercising the family skip.
+  const warm = Array.from({ length: 15 }, (_, i) => `https://warm${i + 1}.example`);
+  const target = "https://opencode.ai/inference/openai/v1/chat/completions";
+  await warmSpentEvidence(target, "deepseek-v4.1-flash-free", warm, 1);
+
+  const vercel = Array.from({ length: 30 }, (_, i) => `https://bansos-relay-s${i + 1}.vercel.app`);
+
+  // Position 5 is INSIDE the walk budget (1 + MAX_SPREAD_ALTERNATES = 13), so the
+  // only way to miss it is to abandon the family after the head refused.
+  const live = 5;
+  const { calls, restore } = stubFetch((url) => (url.includes(`s${live}.vercel.app`) ? 200 : 429), () => ({
+    "retry-after": "43200",
+  }));
+  try {
+    const res = await relayFetch(state(vercel[0]!, vercel.slice(1)), target, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"model":"deepseek-v4.1-flash-free","stream":true,"messages":[{"role":"user","content":"hi"}]}',
+    });
+    assert.equal(res.status, 200, "the relay with room must be reached despite a spent sibling");
+    assert.ok(
+      relayCalls(calls).some((c) => c.url.includes(`s${live}.vercel.app`)),
+      `must walk past spent siblings inside one family, tried ${relayCalls(calls).length}`,
+    );
+  } finally {
+    restore();
   }
 });

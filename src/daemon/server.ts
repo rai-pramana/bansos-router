@@ -55,7 +55,7 @@ import { ADMIN_PATHS, handleAdmin, type AdminOptions } from "./admin";
 import { createSseFrameSplitter, readSseStream } from "../protocols/stream";
 import { callerToolsFromBody, type CallerTools, type Translator } from "../protocols/tool-bridge";
 import { NON_EXHAUSTED_429_COOLDOWN_MS, type RuntimeCatalog } from "./catalog";
-import { isIpBucketTarget } from "../relay/egress";
+import { isPerAddressMetered } from "../relay/egress";
 import type { RateLimiter } from "./rate-limit";
 import {
   ZEN_MIRROR_REFUSAL,
@@ -2676,18 +2676,27 @@ async function runChatForward(
           // Either a burst limit, or one address's bucket is spent while the
           // rest of the fleet still has room.
           //
-          // On a per-EGRESS-ADDRESS gateway (kilo, llm7, beat) the answer belongs
-          // to the ONE address that replied, not to the model: the next request
-          // would land on a different address with its own row, but only if the
-          // model is not parked. Honouring the upstream's Retry-After here is what
-          // used to force a manual relay switch plus a model refresh before
-          // anything worked again, so park just long enough to break a hot loop.
+          // On a per-EGRESS-ADDRESS target the answer belongs to the ONE address
+          // that replied, not to the model: the next request would land on a
+          // different address with its own row, but only if the model is not
+          // parked. Honouring the upstream's Retry-After here is what used to
+          // force a manual relay switch plus a model refresh before anything
+          // worked again, so park just long enough to break a hot loop.
+          //
+          // The opencode deployments belong here too, and that is not a detail:
+          // their limiter keys the row on the egress address (inference-ip.ts /
+          // ipRateLimiter.ts), so a 429 that did NOT come back fleet-wide is one
+          // address's verdict. Measured 2026-11-19: zen production answered 429
+          // on the walk while a relay answered 200 for the SAME model in the same
+          // minute - and the old rule (per-address gateways only) parked the model
+          // for the upstream's full 12h Retry-After, which turned one spent
+          // address into a dead model for the rest of the day.
           //
           // Every other upstream keeps the upstream's own window: a global
           // limiter's Retry-After IS a statement about the model.
           catalog.markRateLimited(
             current.id,
-            isIpBucketTarget(currentUpstream.chatUrl)
+            isPerAddressMetered(currentUpstream.chatUrl)
               ? NON_EXHAUSTED_429_COOLDOWN_MS
               : retryAfterMs,
             { status: upstreamRes.status, message: errorMsg },

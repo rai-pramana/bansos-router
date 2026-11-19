@@ -348,6 +348,11 @@ export function rotateWarpInBackground(): void {
   if (now - _lastRotate < ROTATE_COOLDOWN_MS) return;
   _lastRotate = Date.now();
   _rotating = true;
+  // The proxy is DOWN for the whole rotation (delete -> new -> connect -> tunnel).
+  // Drop the availability cache so callers stop asking a proxy that cannot answer:
+  // a refused connection returns in 0ms, so the latency cost is small, but reporting
+  // the truth is what keeps `egressOrder` from counting WARP as an identity it tried.
+  resetWarpCache();
   void (async () => {
     try {
       await rotateWarpIdentity();
@@ -355,6 +360,9 @@ export function rotateWarpInBackground(): void {
       /* the relay path already served the caller */
     } finally {
       _rotating = false;
+      // The tunnel is back (or the attempt gave up): either way the cached
+      // availability describes the OLD address, so drop it.
+      resetWarpCache();
     }
   })();
 }

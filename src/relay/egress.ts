@@ -196,7 +196,12 @@ const PROBE_EVIDENCE_BAR = 3;
 // traffic started failing at 15:00 - after the 4s build went in and before it was
 // reverted. 8s covers two full candidates plus the extra window, which is the
 // smallest budget that still walks.
-const FAILED_WALK_DEADLINE_MS = 8_000;
+//
+// Configurable because it is a CLOCK, and a clock measures the machine as well as the
+// network: under CPU load the same eight seconds expire before the same work is done,
+// which made the relay tests flake (measured 2026-11-19: 4 failures with four busy
+// loops running, 0 without). Tests raise it; production keeps the measured default.
+const FAILED_WALK_DEADLINE_MS = Number(process.env.BANSOS_WALK_DEADLINE_MS ?? 8_000);
 
 /**
  * Try the request through the WARP egress, and rotate its identity if that IP is
@@ -280,24 +285,103 @@ export function resetWarpServed(): void {
  * A probe must reach the SAME (model, address) row as the real turn, so it keeps
  * the model id and drops everything else. `max_tokens: 1` keeps the upstream's
  * cost of ANSWERING negligible for the one address that says yes.
+ *
+ * "Everything else" is NOT everything: the OpenCode gate reads the request
+ * SHAPE, not just the model. Measured 2026-11-19 through one relay, same minute,
+ * on dev.opencode.ai (which had room):
+ *
+ *     {model, messages:[user "."], max_tokens:1, stream:false}   429 FreeUsageLimitError
+ *     {model, messages:[user "hi"], max_tokens:3, stream:true,
+ *      tools:[{name:"read"}]}                                    200
+ *
+ * So a hand-rolled probe body is refused at the GATE, and a refused probe then
+ * reads as "this address is spent" - the exact false negative the probe exists
+ * to avoid. The daemon already transformed the caller's body into the shape the
+ * upstream demands (fingerprint tools, the `<env>` system block, stream:true),
+ * so the probe is derived FROM that body: shrink the conversation, keep the
+ * frame. Only the content is replaced; `tools`, `tool_choice`, the system
+ * message and `stream` travel unchanged.
+ *
+ * The system message is kept but trimmed to its TAIL when it is large: the
+ * `<env>` marker that the gate looks for is appended at the END of it
+ * (zen.ts ensureOpencodeSystemPrompt), so a tail slice keeps the marker while a
+ * long agent prompt does not turn the probe back into a big upload.
  */
-function probeInit(init: RequestInit): RequestInit {
-  let model = "";
+const PROBE_SYSTEM_KEEP = 4_000;
+
+function probeSystemContent(content: unknown): unknown {
+  if (typeof content === "string") {
+    return content.length <= PROBE_SYSTEM_KEEP ? content : content.slice(-PROBE_SYSTEM_KEEP);
+  }
+  if (Array.isArray(content)) {
+    // The env block is a separate part when the caller sent parts, so keep the
+    // parts that carry it. If none does, keep the last one: something must
+    // remain, and the marker is what matters, not the wording around it.
+    const parts = content.filter(
+      (p) => p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string"
+        && (p as { text: string }).text.includes("</env>"),
+    );
+    return parts.length > 0 ? parts : content.slice(-1);
+  }
+  return content;
+}
+
+function probeInit(init: RequestInit, keepShape: boolean): RequestInit {
+  let parsed: Record<string, unknown> | null = null;
   try {
-    const parsed = JSON.parse(String(init.body)) as { model?: unknown };
-    if (typeof parsed.model === "string") model = parsed.model;
+    const p = JSON.parse(String(init.body)) as unknown;
+    if (p && typeof p === "object" && !Array.isArray(p)) parsed = p as Record<string, unknown>;
   } catch {
     /* not JSON: fall through with no model, the probe is then not worth trying */
   }
-  return {
-    ...init,
-    body: JSON.stringify({
-      model,
-      messages: [{ role: "user", content: "." }],
-      max_tokens: 1,
-      stream: false,
-    }),
-  };
+  const model = typeof parsed?.model === "string" ? parsed.model : "";
+  if (!keepShape) {
+    // A keyless per-address gateway (kilo, llm7, beat) has no shape gate: it only
+    // wants the model and bytes. A minimal body is what makes a refusal cost 0.6s
+    // there instead of the upload of a real turn, and carrying the caller's 22
+    // tools would put the weight straight back.
+    return {
+      ...init,
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: "." }],
+        max_tokens: 1,
+        stream: false,
+      }),
+    };
+  }
+  const stream = parsed?.stream === true;
+  const tools = parsed?.tools;
+  const toolChoice = parsed?.tool_choice;
+  // The responses wire carries `input` (and `instructions`) instead of `messages`.
+  const isResponses = Array.isArray(parsed?.input);
+
+  const probe: Record<string, unknown> = { model, stream };
+  if (tools !== undefined) probe.tools = tools;
+  if (toolChoice !== undefined) probe.tool_choice = toolChoice;
+
+  if (isResponses) {
+    const instructions = parsed?.instructions;
+    if (typeof instructions === "string" && instructions.length > 0) {
+      probe.instructions = instructions.length <= PROBE_SYSTEM_KEEP
+        ? instructions
+        : instructions.slice(-PROBE_SYSTEM_KEEP);
+    }
+    probe.input = [{ role: "user", content: "." }];
+    probe.max_output_tokens = 1;
+    return { ...init, body: JSON.stringify(probe) };
+  }
+
+  const messages = Array.isArray(parsed?.messages) ? (parsed.messages as unknown[]) : [];
+  const system = messages.filter(
+    (m) => m && typeof m === "object" && (m as { role?: unknown }).role === "system",
+  );
+  probe.messages = [
+    ...system.map((m) => ({ ...(m as Record<string, unknown>), content: probeSystemContent((m as { content?: unknown }).content) })),
+    { role: "user", content: "." },
+  ];
+  probe.max_tokens = 1;
+  return { ...init, body: JSON.stringify(probe) };
 }
 
 /**
@@ -685,6 +769,31 @@ function isSpreadTarget(origin: string): boolean {
   return SPREAD_TARGETS.has(origin);
 }
 
+/**
+ * Does this upstream meter its free tier per (egress ADDRESS, model row)?
+ *
+ * The caller needs this to size a non-fleet-wide 429 park. Both kinds of target
+ * qualify: the keyless per-address gateways (kilo, llm7, beat) and the opencode
+ * deployments (production and stage), whose limiter keys its row on the request's
+ * `x-real-ip` - which the fleet strips, so the relay's own egress address lands in
+ * the row (inference-ip.ts / ipRateLimiter.ts).
+ *
+ * It is deliberately NOT `isIpBucketTarget`: that one is the narrower
+ * "one address already holds only 6-8 requests" set, which is why production is
+ * excluded from it. Parking, by contrast, only needs to know whether a 429 speaks
+ * about ONE address or about the model, and for every target here it speaks about
+ * one address.
+ */
+export function isPerAddressMetered(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    const origin = new URL(url).origin;
+    return IP_BUCKET_TARGETS.has(origin) || SPREAD_TARGETS.has(origin);
+  } catch {
+    return false;
+  }
+}
+
 export function resetRelayRetryState(): void {
   _preferred = null;
   _lastGood.clear();
@@ -1041,7 +1150,11 @@ export async function relayFetch(
       // Asking with a tiny body answers the only question the walk needs ("does
       // this address still have room?") in ~0.6s. Once one says yes, the real
       // body goes to THAT address.
-      res = await relayOnce(url, u, probe ? probeInit(init) : init, probe ? null : packed);
+      // The shape the probe must keep is decided by the TARGET, not by the walk:
+      // the opencode deployments read the request frame (tools, `<env>`, stream),
+      // a keyless gateway reads only the model. `spread` is exactly that
+      // distinction, and it is already computed above.
+      res = await relayOnce(url, u, probe ? probeInit(init, spread) : init, probe ? null : packed);
     } catch {
       // Transport failure (dead deployment, DNS, reset).
       _inflight.set(url, Math.max(0, (_inflight.get(url) ?? 1) - 1));
@@ -1331,13 +1444,39 @@ export async function relayFetch(
     // The walk still runs under a hard deadline: a bounded candidate COUNT produced
     // 16-29s failures because each candidate cost seconds, and the caller
     // experiences a clock, not a count.
-    const probeWalk = IP_BUCKET_TARGETS.has(u.origin) && probeWorthIt;
+    //
+    // A PROBE walk is not only for the keyless per-address gateways. Both
+    // opencode deployments meter per (egress address, model row) just the same,
+    // and their bodies are the LARGEST this daemon ever sends (a zen turn carries
+    // the whole agent prompt: measured p90 218k tokens on production). A refused
+    // candidate there pays that upload before it answers 429 - measured on this
+    // host at 3.27s for 227k tokens against 0.56s for 20 tokens.
+    //
+    // So the evidence gate below, not the target, decides: `probeWorthIt` needs
+    // PROBE_EVIDENCE_BAR distinct addresses already refused for this row, which
+    // keeps the 3.12s probe tax off a healthy family (probe+real 5.58s vs real
+    // only 2.46s) and pays it only where refusals have already been observed.
+    const probeWalk = (IP_BUCKET_TARGETS.has(u.origin) || spread) && probeWorthIt;
+    // The FAMILY skip is a different claim from probing, and for the opencode
+    // deployments it is not supported by measurement.
+    //
+    // On the keyless gateways one egress address holds 6-8 requests, so a whole
+    // Vercel family sharing a bucket is plausible and was measured. On zen
+    // production it was NOT: measured 2026-11-19, the SAME ten relays yielded
+    // egress addresses answering 200 for the same model in one minute while their
+    // siblings refused. A shared family bucket there is a THROTTLE WINDOW, not a
+    // bucket, so skipping the remaining 200-odd relays of that family trades a real
+    // answer for a guess.
+    //
+    // Probing stays everywhere (it is evidence-gated and pays for itself on a large
+    // upload); family skipping stays on the shallow-row gateways only.
+    const skipSpentFamilies = IP_BUCKET_TARGETS.has(u.origin);
     for (let i = 0; i < rest.length; i++) {
       if (outOfTime()) break;
       const url = rest[i]!;
       // Skip a spent family, but keep the LAST candidate: it is the one that
       // decides whether the caller gets an upstream answer or a fabricated one.
-      if (probeWalk && spentFamilies.has(relayFamily(url)) && i < rest.length - 1) continue;
+      if (probeWalk && skipSpentFamilies && spentFamilies.has(relayFamily(url)) && i < rest.length - 1) continue;
       if (probeWalk) {
         // Cheap room check, then hand the real body to an address that said yes.
         const p = await probeFor(url);
@@ -1384,6 +1523,8 @@ export async function relayFetch(
     // 19-21s, which is the number this whole change is trying to remove.
     for (const c of extra) {
       if (outOfTime()) break;
+      // This whole window is already per-address-gateway only, so the family skip
+      // always applies here (see skipSpentFamilies in the walk above).
       if (spentFamilies.has(relayFamily(c)) && c !== extra[extra.length - 1]) continue;
       const p = await probeFor(c);
       if (p.kind === "ok") {
