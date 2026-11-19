@@ -514,6 +514,15 @@ export function isIpBucketTarget(url: string | undefined): boolean {
 // healthy relays into 503s, and 2 workers keeping all but one real 404).
 const RACE_WIDTH = 6;
 
+// How many candidates a POOL-WIDE verdict races before answering.
+//
+// The verdict already established that the whole pool refuses (see zenPoolIsGlobal), so
+// this is a cross-check, not a search: the first candidate refused AND the guard
+// confirmed it, so one more independent address is enough to rule out a single bad relay
+// without paying the walk. Measured 2026-11-20: with RACE_WIDTH (6) the first request
+// still took 8.4s because six candidates at ~1.4s each consumed the whole budget.
+const POOL_WIDE_CONFIRM_WIDTH = 2;
+
 // Is this a free-tier quota rejection (as opposed to a burst rate limit)?
 // Both arrive as 429; only the quota one carries a long Retry-After or the
 // FreeUsageLimitError body.
@@ -1800,7 +1809,16 @@ export async function relayFetch(
   //
   // `probeWorthIt` is computed ABOVE (before the first candidate) so the same
   // decision covers the head of the walk and its tail; it is not recomputed here.
-  // Racing stays gated on majority evidence, NOT on the origin.
+  // A pool-wide verdict needs only a CONFIRMATION, not a search.
+  //
+  // The guard already proved the whole pool is refusing (223/223 measured, plus house IP
+  // and WARP). Six concurrent candidates would spend the full 8s budget to re-learn it,
+  // which is what kept the first request at 8.4s even after the verdict fired. Two
+  // candidates cross-check the head without paying for a fleet sweep.
+  //
+  // A normal race keeps the wide width: there the fleet may genuinely have room and the
+  // width is what finds it.
+  const raceWidth = zenPoolWide ? POOL_WIDE_CONFIRM_WIDTH : RACE_WIDTH;
   //
   // It looks free to race a per-address 429 - the refusal itself costs nothing -
   // but every candidate that ANSWERS spends one request of that address' row, and
@@ -1843,7 +1861,7 @@ export async function relayFetch(
         if (a.kind === "ok") served = true;
       }
     };
-    const width = Math.min(RACE_WIDTH, rest.length);
+    const width = Math.min(raceWidth, rest.length);
     await Promise.all(Array.from({ length: width }, () => worker()));
     const winner = attempts.find((a) => a.kind === "ok");
     if (winner && winner.kind === "ok") return markRelayUsed(winner.res, winner.url);
