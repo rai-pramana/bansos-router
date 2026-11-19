@@ -752,6 +752,15 @@ export async function relayFetch(
     | { kind: "refusal"; url: string }
     | { kind: "transport"; url: string };
 
+  // ONE clock for the whole failure path.
+  //
+  // The walk and the extra window each had their own 8s deadline, so a doomed
+  // request paid first-attempt + 8s + 8s = 19-21s (measured 2026-11-19:
+  // durationMs=19247, 21500, 19806). Two budgets that run back to back are one
+  // budget of their sum, and the caller sees the sum.
+  const failDeadline = Date.now() + FAILED_WALK_DEADLINE_MS;
+  const outOfTime = (): boolean => Date.now() > failDeadline;
+
   const attempt = async (url: string, probe = false): Promise<Attempt> => {
     let res: Response;
     _inflight.set(url, (_inflight.get(url) ?? 0) + 1);
@@ -971,9 +980,8 @@ export async function relayFetch(
     // produced 16-29s failures because each candidate cost seconds; what the
     // caller experiences is the clock, so the clock is what gets bounded.
     const probeWalk = IP_BUCKET_TARGETS.has(u.origin);
-    const deadline = Date.now() + FAILED_WALK_DEADLINE_MS;
     for (let i = 0; i < rest.length; i++) {
-      if (Date.now() > deadline) break;
+      if (outOfTime()) break;
       const url = rest[i]!;
       if (probeWalk) {
         // Cheap room check, then hand the real body to an address that said yes.
@@ -1014,13 +1022,11 @@ export async function relayFetch(
     const extra = allCandidates
       .slice(from, from + walkBudget)
       .filter((c) => !penalized(c, Date.now(), u, model));
-    // The extra window is bounded by the clock as well. It exists to rescue a
-    // request, not to extend a doomed one: without a deadline the second window
-    // re-paid the same per-candidate cost and the failure grew back to 17-19s
-    // (measured 2026-11-19, rounds of 3 concurrent requests).
-    const deadline = Date.now() + FAILED_WALK_DEADLINE_MS;
+    // The extra window shares the SAME clock. It exists to rescue a request, not
+    // to extend a doomed one - a second budget of its own made the failure
+    // 19-21s, which is the number this whole change is trying to remove.
     for (const c of extra) {
-      if (Date.now() > deadline) break;
+      if (outOfTime()) break;
       const p = await probeFor(c);
       if (p.kind === "ok") {
         const real = await attempt(c);
