@@ -70,8 +70,22 @@ test("a 6h boundary is the line, and it is inclusive", () => {
 
 test("a missing or junk Retry-After is walked", () => {
   for (const h of [null, "", "garbage", "0", "-5"]) {
-    assert.equal(poolWideVerdictForTest(PROD, 429, h, 99), false, `header ${JSON.stringify(h)}`);
+    assert.equal(poolWideVerdictForTest(PROD, 429, h, 999), false, `header ${JSON.stringify(h)}`);
   }
+});
+
+test("an HTTP-date Retry-After is understood, not mis-read as 'not daily'", () => {
+  // The spec allows either form. A date-only parser would treat this as junk and
+  // silently lose the shortcut on an upstream that answers with a date.
+  const eightHoursOut = new Date(Date.now() + 8 * 3600_000).toUTCString();
+  assert.equal(poolWideVerdictForTest(PROD, 429, eightHoursOut, MIN), true);
+
+  const twoMinutesOut = new Date(Date.now() + 120_000).toUTCString();
+  assert.equal(
+    poolWideVerdictForTest(PROD, 429, twoMinutesOut, MIN),
+    false,
+    "a near-dated window is a burst throttle and must still be walked",
+  );
 });
 
 test("a non-429 status never closes the pool", () => {

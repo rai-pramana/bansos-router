@@ -259,6 +259,20 @@ const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
 const FALLBACK_BUDGET_MS = envMs("BANSOS_FALLBACK_BUDGET_MS", 20_000);
 
 /**
+ * The wall-clock ceiling for one caller's request, across EVERY identity.
+ *
+ * Each stage has its own budget (walk 8s, each WARP attempt 8s, each fallback 20s) and
+ * there are four WARP call sites plus three fallbacks, so the theoretical worst case is
+ * ~64s even though no single stage is wrong. Measured 2026-11-19 over two hours: the
+ * worst FAILED request was 17.2s, so this ceiling does not change observed behaviour -
+ * it exists so that a pathological combination cannot turn into a minute-long hang.
+ *
+ * When the ceiling is reached the caller keeps the last real answer it has, which is an
+ * upstream refusal rather than an invented one.
+ */
+const REQUEST_CEILING_MS = envMs("BANSOS_REQUEST_CEILING_MS", 45_000);
+
+/**
  * Try the request through the WARP egress, and rotate its identity if that IP is
  * spent too.
  *
@@ -567,7 +581,7 @@ async function fetchBounded(
  * The caller's signal is chained for the whole life of the stream (client aborts
  * must still work); only the budget timer is disarmed on header arrival.
  */
-async function fetchWithWalkDeadline(
+export async function fetchWithWalkDeadline(
   targetUrl: string,
   init: RequestInit,
   budgetMs: number,
@@ -597,18 +611,16 @@ async function fetchWithWalkDeadline(
 /**
  * Is this target's daily quota keyed on something other than the egress address?
  *
- * zen production is: its edge does not forward x-real-ip, so the limiter keys the
- * daily row on the literal "unknown" and every anonymous OpenCode user on the
- * internet shares it. That is why the stage deployment exists (its own database =
- * its own bucket) and why no relay, WARP IP, or house IP can escape a spent
- * production pool.
- *
- * Measured 2026-11-19 23:52 WITA: 223/223 relays answered 429 for
- * deepseek-v4.1-flash-free while house IP and WARP answered 429 in 0.43-0.63s with
- * the SAME Retry-After pointing at 00:00 UTC.
- *
- * zen-stage is deliberately NOT included: it is a separate deployment with its own
- * database, so its rows are genuinely per-address and a walk there can find room.
+ * NOTE ON THE MECHANISM: what follows is the reason recorded in this codebase, not a
+ * fresh proof. `SPREAD_TARGETS` below carries the opposite reading ("a relayed request
+ * is stamped with the relay's address, so it never touches that row") and calls the
+ * shared-unknown theory a misread. Both claims cannot be true. What IS measured, and
+ * all this guard needs, is the OUTCOME on 2026-11-19 23:52 WITA: 223/223 relays
+ * refused for deepseek-v4.1-flash-free, the house IP and WARP refused too, and every
+ * Retry-After pointed at the same 00:00 UTC instant. Whether that is one global row or
+ * a fleet-wide throttle at the same reset, no egress identity escapes it - which is the
+ * only fact the verdict below is allowed to act on. Resolve the mechanism before
+ * extending this predicate to another origin.
  */
 function zenPoolIsGlobal(u: URL): boolean {
   return u.origin === "https://opencode.ai";
@@ -630,24 +642,40 @@ const POOL_WIDE_MIN_WINDOW_MS = 6 * 60 * 60_000;
  * Does this Retry-After name a DAILY refill moment?
  *
  * A burst throttle answers with seconds and clears on its own, so walking it is
- * correct and ending the walk would hide real capacity. A daily free-tier bucket
- * answers with hours and stays closed until the reset instant. Only the second is
- * evidence that no egress identity can escape.
+ * correct and shortcutting would hide real capacity. A daily free-tier bucket answers
+ * with hours and stays closed until the reset instant.
+ *
+ * Both header forms are accepted, because the spec allows either and the gate would
+ * otherwise mis-read an HTTP-date as "not daily" and silently lose the shortcut:
+ * delta-seconds ("28247") and an HTTP-date ("Fri, 20 Nov 2026 00:00:00 GMT").
+ *
+ * Not shared with `parseRetryAfterMs` in daemon/server.ts: that module imports THIS
+ * one, so reaching back for it would be a circular import. The duplication is 6 lines
+ * and the two have different contracts anyway - that one returns a duration for the
+ * caller's cooldown, this one answers a yes/no about the window.
  */
 function retryAfterLooksDaily(header: string | null): boolean {
   if (!header) return false;
-  const secs = Number.parseInt(header.trim(), 10);
-  if (!Number.isFinite(secs) || secs <= 0) return false;
-  return secs * 1000 >= POOL_WIDE_MIN_WINDOW_MS;
+  const raw = header.trim();
+  let ms: number | undefined;
+  const secs = Number(raw);
+  if (Number.isFinite(secs)) {
+    if (secs <= 0) return false;
+    ms = secs * 1000;
+  } else {
+    const at = Date.parse(raw);
+    if (Number.isNaN(at)) return false;
+    ms = at - Date.now();
+  }
+  return ms !== undefined && ms >= POOL_WIDE_MIN_WINDOW_MS;
 }
 
 /**
- * Remember that a target's pool refused an identity while its daily window is
+ * Remember that a target's pool refused this request while its daily window is
  * still hours away.
  *
- * The relay layer has no logger, so this counter is how the daemon and the ops
- * tooling learn that a walk was cut short by a pool-wide verdict rather than by
- * its clock. It is read through `poolWideRefusalsForTest`.
+ * The relay layer has no logger, so this counter is how ops tooling can see that a
+ * walk was cut short by a pool-wide verdict rather than by its clock.
  */
 const _poolWideRefusals = new Map<string, number>();
 
@@ -1322,9 +1350,16 @@ export async function relayFetch(
   // budget of their sum, and the caller sees the sum.
   const failDeadline = Date.now() + FAILED_WALK_DEADLINE_MS;
   const outOfTime = (): boolean => Date.now() > failDeadline;
-  // What is left of the walk budget, floored at zero. The post-walk fallbacks use it
-  // so the whole failure path - walk AND fallbacks - is bounded by one number.
+  // The walk's own clock. It does NOT bound the fallbacks any more - they have
+  // FALLBACK_BUDGET_MS of their own, because a spent walk left them a remainder of zero
+  // and a zero budget used to fabricate a 429 without asking anyone.
   const remainingWalkBudget = (): number => Math.max(0, failDeadline - Date.now());
+  // The whole-request ceiling, across every identity. Each stage's budget is sensible;
+  // their SUM is not (4 WARP attempts + 3 fallbacks ≈ 64s theoretically), so this is the
+  // one number the caller can rely on. Measured worst FAILED request: 17.2s, so this
+  // only bites on a pathological combination.
+  const requestStartedAt = Date.now();
+  const pastCeiling = (): boolean => Date.now() - requestStartedAt > REQUEST_CEILING_MS;
 
   // Families that already answered a quota 429 during THIS request.
   //
@@ -1574,14 +1609,48 @@ export async function relayFetch(
     // It reports `transport`, which is the honest shape: the relay did not answer in
     // time, so it carries no Response and the walk continues to the next candidate.
   let firstTimer: ReturnType<typeof setTimeout> | undefined;
-  const first = await Promise.race<Attempt>([
-    attempt(candidates[0]!).finally(() => {
-      if (firstTimer) clearTimeout(firstTimer);
-    }),
-    new Promise<Attempt>((resolve) => {
-      firstTimer = setTimeout(() => resolve({ kind: "transport", url: candidates[0]!, timedOut: true }), FAILED_WALK_DEADLINE_MS);
-    }),
-  ]);
+  // The race cannot cancel its loser, so the loser's work has to be adopted.
+  //
+  // `Promise.race` leaves the slow attempt running. If the timer wins and that attempt
+  // then lands a 200, nobody holds the Response: an upstream generation is billed and
+  // its socket stays open until GC. So keep a handle on the attempt and, when the race
+  // resolves without it, cancel whatever it eventually returns.
+  //
+  // A late attempt is not wasted silently: its verdict is still evidence, so a quota
+  // refusal is recorded (it tells us the address is spent), while a late SUCCESS is
+  // simply cancelled - we cannot serve it to the caller any more.
+  let lateAttempt: Promise<Attempt> | null = attempt(candidates[0]!);
+  let first: Attempt;
+  try {
+    first = await Promise.race<Attempt>([
+      lateAttempt.finally(() => {
+        if (firstTimer) clearTimeout(firstTimer);
+      }),
+      new Promise<Attempt>((resolve) => {
+        firstTimer = setTimeout(() => resolve({ kind: "transport", url: candidates[0]!, timedOut: true }), FAILED_WALK_DEADLINE_MS);
+      }),
+    ]);
+  } catch {
+    first = { kind: "transport", url: candidates[0]!, timedOut: false };
+  }
+  // Did the race resolve without the attempt? Then it is still in flight: adopt it.
+  const attemptSettled = first.kind !== "transport" || !first.timedOut;
+  if (!attemptSettled) {
+    void lateAttempt
+      .then(async (late) => {
+        if (late.kind === "ok") {
+          // Nobody can use this answer: release the body so the connection closes.
+          await late.res.body?.cancel().catch(() => {});
+        } else if (late.kind === "quota") {
+          // The address is spent after all: record it so the walk skips its siblings.
+          if (IP_BUCKET_TARGETS.has(u.origin)) spentFamilies.add(relayFamily(late.url));
+        }
+      })
+      .catch(() => {
+        /* a failed late attempt is just a slow relay: nothing to record */
+      });
+  }
+  lateAttempt = null;
   record(first);
   // The first attempt's family counts too: it is the one that usually finds the
   // bucket spent, and the walk must not re-try its 160 siblings.
@@ -1592,11 +1661,9 @@ export async function relayFetch(
 
   // Does the refusal already prove the WHOLE pool is closed?
   //
-  // Some upstreams do not meter per egress address at all, and zen production is
-  // one of them: its edge does not forward x-real-ip, so the daily bucket is keyed
-  // on the literal "unknown" and is shared with every anonymous OpenCode user on
-  // the internet (recorded in src/daemon/server.ts beside the stage upstream,
-  // which exists precisely because production's bucket is global).
+  // Some upstreams meter a bucket no egress identity can escape, and zen production
+  // behaves that way on the evidence below. (The MECHANISM is contested inside this
+  // file - see the note on `zenPoolIsGlobal`; only the measured outcome is relied on.)
   //
   // Measured 2026-11-19 23:52 WITA, model deepseek-v4.1-flash-free:
   //   * all 223 relays answered 429 (222 quota bodies, 1 x 503) - ZERO 200s;
@@ -1615,8 +1682,8 @@ export async function relayFetch(
   //   * Retry-After must point at a DAILY refill (>= POOL_WIDE_MIN_WINDOW_MS);
   //   * at least POOL_WIDE_EVIDENCE_MIN distinct addresses refused for this row, so
   //     one unlucky candidate is never enough.
-  // This only ENDS the walk: it does not park the model, so the next request tries
-  // again from a fresh head and a single 200 still wins.
+  // The walk is cut short on evidence, and the model is then parked - see the
+  // `fleetExhausted` arm at the end of this function.
   const poolWide =
     first.kind === "quota" &&
     zenPoolIsGlobal(u) &&
@@ -1889,6 +1956,12 @@ export async function relayFetch(
       // source reported as a rate limit, which is exactly the failure this work exists
       // to remove. The house IP answers in ~1.8s, so a bounded attempt is affordable and
       // infinitely more honest than refusing to ask.
+      // Never start a fallback once the whole-request ceiling has passed: at that point
+      // the honest thing is to answer with what we already have, not to add another stage.
+      if (pastCeiling()) return last ?? new Response(
+        JSON.stringify({ error: { message: "request ceiling reached", type: "timeout_error" } }),
+        { status: 504, headers: { "content-type": "application/json" } },
+      );
       const direct = await fetchBounded(targetUrl, init, FALLBACK_BUDGET_MS);
       if (direct.status !== 429) {
         // The house IP served while the fleet refused: the strongest possible
@@ -1914,7 +1987,12 @@ export async function relayFetch(
   // Only when NO attempt produced a response (all transport errors) is a direct fetch
   // needed - and it gets the same own budget as the fallback above, for the same reason:
   // a zero budget here fabricated a 429 instead of asking.
-  const final = last ?? (await fetchBounded(targetUrl, init, FALLBACK_BUDGET_MS));
+  const final = last ?? (pastCeiling()
+    ? new Response(
+        JSON.stringify({ error: { message: "request ceiling reached", type: "timeout_error" } }),
+        { status: 504, headers: { "content-type": "application/json" } },
+      )
+    : await fetchBounded(targetUrl, init, FALLBACK_BUDGET_MS));
   // Did the WHOLE fleet run out, or only the addresses this request happened
   // to try? The caller parks the model fleet-wide on a quota 429, so it must
   // know the difference: a 429 on 13 of 160 addresses is not exhaustion.
@@ -1930,8 +2008,21 @@ export async function relayFetch(
   //
   // Until then the model stays alive and the NEXT request lands on another
   // address.
+  // A pool-wide verdict IS fleet exhaustion, and must be reported as such.
+  //
+  // The daemon parks a model only when this header says the whole fleet is spent,
+  // and the park is what stops the next request from paying the walk again. Without
+  // this arm the walk shortcut below was cosmetic: it cut each request from 8s to
+  // ~7s but every request still paid a round-trip, because the model was never
+  // parked. Measured 2026-11-20 00:40: six consecutive requests averaged 7.37s for
+  // a condition that lasts until 08:00 WITA.
+  //
+  // Measured evidence that the fleet verdict is the right answer here (see the
+  // measurement block at the top of this function): 223/223 relays refused, house
+  // IP and WARP refused with the same Retry-After, all pointing at 00:00 UTC.
   const fleetExhausted =
-    quotaHit && (fleetIsSpent(state, u, model) || fleetIsEssentiallySpent(state, u, model));
+    zenPoolWide ||
+    (quotaHit && (fleetIsSpent(state, u, model) || fleetIsEssentiallySpent(state, u, model)));
   return markFleetExhausted(final, fleetExhausted);
 }
 
