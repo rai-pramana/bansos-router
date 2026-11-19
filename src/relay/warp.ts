@@ -373,8 +373,15 @@ export function rotateWarpInBackground(): void {
     _strikes = 0;
     return;
   }
-  _strikes = 0;
+  // Consume the strikes only when they actually cause a rotation.
+  //
+  // Clearing them before the cooldown check threw the evidence away: refusals that
+  // arrived during a cooldown reset the counter, so the next legitimate window started
+  // from zero and needed three more strikes before it could act. A rotation is
+  // rate-limited by ROTATE_COOLDOWN_MS already; strikes are the EVIDENCE, and evidence
+  // should survive a wait it cannot use.
   if (now - _lastRotate < ROTATE_COOLDOWN_MS) return;
+  _strikes = 0;
   _lastRotate = Date.now();
   _rotating = true;
   // The proxy is DOWN for the whole rotation (delete -> new -> connect -> tunnel).
