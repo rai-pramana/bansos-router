@@ -335,6 +335,56 @@ test("a WARP answer names the warp identity, not the configured relay", async ()
   );
 });
 
+// A rotation takes the proxy DOWN for its whole duration (delete -> new -> connect ->
+// tunnel). The availability cache used to keep answering "ok" for 60s across that
+// window, so every request inside it asked a proxy that could not answer.
+//
+// This asserts on the CACHE state at the moment the rotation starts, not on
+// warpAvailable() afterwards: the rotation runs concurrently and its own `finally`
+// re-resets the cache when it ends, so a later read would test the end state instead of
+// the start.
+test("a rotation invalidates the WARP availability cache", async () => {
+  const warp = await import("../src/relay/warp.js");
+  process.env.BANSOS_WARP_EGRESS = "1";
+  try {
+    warp.resetWarpCache();
+    warp.resetWarpRotateClock();
+    // Prime the cache as available: the stubbed probe answers.
+    const { restore } = stubFetch(() => 200);
+    try {
+      assert.equal(await warp.warpAvailable(), true, "the stub proves availability");
+    } finally {
+      restore();
+    }
+    assert.equal(warp.warpAvailableCached(), true, "the answer must be cached to start with");
+
+    // A rotation only starts once the guards allow it: ROTATE_AFTER_STRIKES (3) strikes,
+    // and some OTHER identity having served the origin recently.
+    warp.noteNonWarpServed();
+    const { restore: restoreWarp } = stubFetch(() => 200);
+    try {
+      // The cache is dropped synchronously when the rotation starts, so assert inside
+      // the same tick - before the background work can finish and reset it again.
+      for (let i = 0; i < 3; i++) warp.rotateWarpInBackground();
+      assert.equal(
+        warp.isRotatingForTest(),
+        true,
+        "the guards must have allowed a rotation (otherwise this test proves nothing)",
+      );
+      assert.equal(
+        warp.warpAvailableCached(),
+        null,
+        "starting a rotation must drop the cached availability, not serve a stale ok",
+      );
+    } finally {
+      restoreWarp();
+      warp.resetWarpRotateClock();
+    }
+  } finally {
+    process.env.BANSOS_WARP_EGRESS = "0";
+  }
+});
+
 test("warp-first asks WARP before spending any relay", async () => {
   const { resetWarpCache } = await import("../src/relay/warp.js");
   const { resetWarpServed } = await import("../src/relay/egress.js");

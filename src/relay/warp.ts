@@ -386,6 +386,16 @@ export function warpStrikes(): number {
   return _strikes;
 }
 
+/** Is a rotation currently running? (test/ops hook) */
+export function isRotatingForTest(): boolean {
+  return _rotating;
+}
+
+/** The cached availability answer, without probing (test/ops hook). */
+export function warpAvailableCached(): boolean | null {
+  return _available ? _available.ok : null;
+}
+
 /**
  * WARP answered. Clear the strikes: the evidence that mattered was "this IP stays
  * spent", and it just stopped being true. Without this a long session with one bad
