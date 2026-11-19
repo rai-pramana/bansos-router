@@ -33,14 +33,27 @@ function state(url: string, extras: string[] = []): RelayState {
   };
 }
 
-type Call = { url: string; body: unknown };
+type Call = { url: string; body: unknown; proxy?: string };
+
+// Calls to the upstream itself, with the WARP availability probe filtered out.
+// That probe hits a public IP echo and is not a relay attempt; letting it into the
+// assertions made them count an extra request and broke on an unrelated change.
+function relayCalls(calls: Call[]): Call[] {
+  return calls.filter((c) => !c.url.includes("ipify") && !c.proxy);
+}
 
 function stubFetch(reply: (url: string, n: number) => number): { calls: Call[]; restore: () => void } {
   const calls: Call[] = [];
   const original = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    calls.push({ url, body: init?.body });
+    // `proxy` marks a WARP request. Recording it lets a test assert WHICH identity
+    // was consulted first - the whole point of the egress order.
+    const proxy = (init as { proxy?: string } | undefined)?.proxy;
+    calls.push({ url, body: init?.body, proxy });
+    // The WARP availability probe asks a public IP echo. It is not the thing under
+    // test, and letting it consume the reply script would shift the fixture's counter.
+    if (url.includes("ipify")) return new Response("203.0.113.7", { status: 200 });
     const status = reply(url, calls.length);
     return new Response(status === 200 ? '{"ok":true}' : '{"error":{"type":"FreeUsageLimitError"}}', {
       status,
@@ -270,6 +283,69 @@ test("a per-address gateway rotates the walk head when no relay is known good", 
 // marker, and rotation rate limiting.
 // The WARP branch must be REACHABLE on a per-IP gateway even when no relay reported a
 // quota 429: the walk can also die from transport errors while every quota is fine.
+// The order is a measured decision, not a preference: WARP is both the fastest
+// identity and the only one that spends no Vercel FOT (2026-11-19, kilo with the
+// Vercel bucket spent: WARP 1.72s probe / 7.20s real turn, vs netlify 2.90s /
+// 16.43s and clody 3.63s / 20.77s).
+// WARP is its own identity, so its answers must NOT be attributed to the configured
+// relay: that made `/bansos/relay` and the activity log claim a relay served traffic
+// it never touched (observed 2026-11-19: 15 requests logged as yul1-aries while the
+// WARP path answered every one).
+test("a WARP answer names the warp identity, not the configured relay", async () => {
+  const { WARP_IDENTITY_LABEL } = await import("../src/relay/egress.js");
+  assert.equal(WARP_IDENTITY_LABEL, "warp");
+  assert.notEqual(
+    WARP_IDENTITY_LABEL,
+    "https://bansos-relay-yul1-aries.vercel.app",
+    "a relay URL must never be used as the WARP label",
+  );
+});
+
+test("warp-first asks WARP before spending any relay", async () => {
+  const { resetWarpCache } = await import("../src/relay/warp.js");
+  const { resetWarpServed } = await import("../src/relay/egress.js");
+  resetWarpServed();
+  resetWarpCache();
+  process.env.BANSOS_WARP_EGRESS = "1"; // enabled, but the fetch below is stubbed
+  process.env.BANSOS_EGRESS_ORDER = "warp-first"; // the order under test
+  try {
+    const fleet = ["https://r1.example", "https://r2.example"];
+    const { calls, restore } = stubFetch((url) => (url.includes("r1") || url.includes("r2") ? 200 : 429));
+    try {
+      const res = await relayFetch(
+        state(fleet[0]!, fleet[1]! ? [fleet[1]!] : []),
+        "https://api.kilo.ai/api/gateway/chat/completions",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: '{"model":"baidu/ernie-5.5-flash-preview:free"}',
+        },
+      );
+      // Whatever happened, the fleet must not have been walked before WARP was
+      // consulted: the first real fetch is either the WARP probe or a relay, and the
+      // order is observable through the proxy marker.
+      const firstCall = calls[0];
+      assert.ok(firstCall, "at least one fetch must happen");
+      const usedProxy = !!(firstCall as { proxy?: string }).proxy;
+      assert.equal(
+        usedProxy || calls.length === 0,
+        true,
+        `with warp-first the first fetch must be the proxied WARP probe, saw ${JSON.stringify(calls.map((c) => (c as { proxy?: string }).proxy ?? null))}`,
+      );
+      assert.ok([200, 429].includes(res.status), "the caller still gets a real answer");
+    } finally {
+      restore();
+    }
+  } finally {
+    process.env.BANSOS_WARP_EGRESS = "0";
+    // Restore the TEST default explicitly. `delete` would fall back to the
+    // PRODUCTION default (warp-first) and silently change every test that runs
+    // after this one - which is exactly how two walk tests started failing.
+    process.env.BANSOS_EGRESS_ORDER = "relay-first";
+    resetWarpCache();
+  }
+});
+
 test("a dead fleet still reaches the WARP egress on a per-IP gateway", async () => {
   const { warpAvailable, resetWarpCache } = await import("../src/relay/warp.js");
   const { resetWarpServed } = await import("../src/relay/egress.js");
@@ -397,7 +473,7 @@ test("a per-address gateway sticks to one relay for a few requests, then rotates
     for (let i = 0; i < 7; i++) {
       calls.length = 0;
       await relayFetch(st, "https://api.kilo.ai/api/gateway/chat/completions", init);
-      used.push(calls[0]!.url);
+      used.push(relayCalls(calls)[0]!.url);
     }
     // 5 requests on the first address, then the walk moves on
     assert.equal(used.slice(0, 5).every((u) => u === used[0]), true,
@@ -424,7 +500,7 @@ test("a spread lane without a per-address row still rotates every request", asyn
     for (let i = 0; i < 4; i++) {
       calls.length = 0;
       await relayFetch(st, "https://dev.opencode.ai/inference/v1/chat/completions", init);
-      used.push(calls[0]!.url);
+      used.push(relayCalls(calls)[0]!.url);
     }
     assert.equal(new Set(used).size, 4, `expected 4 different relays, saw ${used.join(", ")}`);
   } finally {
@@ -480,21 +556,21 @@ test("a per-address 429 is walked, not raced: only the address that answers is s
     // asks r2 with a TINY probe body (a refused attempt costs its upload, and a
     // real turn is 300-890 KB), then sends the real body to r2.
     assert.deepEqual(
-      calls.map((c) => c.url),
+      relayCalls(calls).map((c) => c.url),
       ["https://r1.example", "https://r2.example", "https://r2.example"],
       "the walk must stop at the first address that answers",
     );
     // The probe must be small and must still name the same model, otherwise it
     // asks a different row than the real turn.
-    const probe = JSON.parse(String(calls[1]!.body)) as { model?: string; max_tokens?: number };
+    const probe = JSON.parse(String(relayCalls(calls)[1]!.body)) as { model?: string; max_tokens?: number };
     assert.equal(probe.model, "baidu/ernie-5.5-flash-preview:free");
     assert.equal(probe.max_tokens, 1, "the probe must be the smallest possible body");
     assert.ok(
-      String(calls[1]!.body).length < 200,
-      `probe body must be tiny, was ${String(calls[1]!.body).length} B`,
+      String(relayCalls(calls)[1]!.body).length < 200,
+      `probe body must be tiny, was ${String(relayCalls(calls)[1]!.body).length} B`,
     );
     // And the real body still reaches the winner untouched.
-    assert.equal(String(calls[2]!.body), '{"model":"baidu/ernie-5.5-flash-preview:free"}');
+    assert.equal(String(relayCalls(calls)[2]!.body), '{"model":"baidu/ernie-5.5-flash-preview:free"}');
   } finally {
     restore();
   }

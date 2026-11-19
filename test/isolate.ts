@@ -10,6 +10,22 @@ import path from "node:path";
 
 process.env.NO_UPDATE_NOTIFIER = "1";
 
+// Tests must never reach the real WARP egress.
+//
+// `warp-first` is the production default and WARP is a REAL local proxy on this
+// host, so without this every test that goes through relayFetch would issue a
+// proxied request to a live upstream: slow, non-deterministic, and dependent on
+// whether WARP happens to be connected. Tests that exercise the WARP branch opt in
+// explicitly (and stub the network), so the default here is "off".
+if (process.env.BANSOS_WARP_EGRESS === undefined) process.env.BANSOS_WARP_EGRESS = "0";
+
+// Production defaults to warp-first (it is measurably cheaper). Tests default to
+// relay-first so a test that asserts on the FLEET walk really exercises the walk:
+// with warp-first a stubbed WARP answers 200 and the walk never runs, which would
+// turn every ordering assertion into a tautology. Tests that cover the WARP path or
+// the order itself set this explicitly.
+if (process.env.BANSOS_EGRESS_ORDER === undefined) process.env.BANSOS_EGRESS_ORDER = "relay-first";
+
 if (!process.env.BANSOS_DIR) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bansos-test-"));
     process.env.BANSOS_DIR = dir;

@@ -4,7 +4,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { BANSOS_DIR, RELAY_STATE_FILE, readJson, writeJsonAtomic } from "../daemon/state";
-import { WARP_PROXY_URL, warpAvailable, rotateWarpIfDue } from "./warp.js";
+import { WARP_PROXY_URL, egressOrder, warpAvailable, rotateWarpIfDue } from "./warp.js";
 
 // only known keyless upstream origins may be targeted via the relay; each entry must equal an upstream chatUrl origin
 // must match each upstream's base-URL origin: LLM7_BASE_URL is
@@ -181,6 +181,10 @@ async function warpAttempt(
   model: string | undefined,
 ): Promise<Response | null> {
   if (!(await warpAvailable())) return null;
+  const serve = (res: Response): Response => {
+    signalWarpServed(u.origin, model);
+    return markRelayUsed(res, WARP_IDENTITY_LABEL);
+  };
 
   const proxied = (): Promise<Response> =>
     fetch(targetUrl, { ...init, proxy: WARP_PROXY_URL } as RequestInit & { proxy: string });
@@ -189,8 +193,7 @@ async function warpAttempt(
     const res = await proxied();
     if (res.status !== 429) {
       // Not a quota verdict: hand it back, the caller counts it as served.
-      signalWarpServed(u.origin, model);
-      return res;
+      return serve(res);
     }
     await res.body?.cancel();
   } catch {
@@ -204,8 +207,7 @@ async function warpAttempt(
   try {
     const retry = await proxied();
     if (retry.status !== 429) {
-      signalWarpServed(u.origin, model);
-      return retry;
+      return serve(retry);
     }
     await retry.body?.cancel();
   } catch {
@@ -884,6 +886,10 @@ export async function relayFetch(
     // rescuing - and it returns early, so without this the WARP path below would
     // never run when it is needed most (measured 2026-11-19: fleet marked spent +
     // house IP 429 answered 429 in 0.4s while a WARP IP was fresh).
+    // This branch returns EARLY, before the walk and before the warp-first attempt,
+    // so it cannot rely on either having run: every relay is already marked spent and
+    // the house IP is the only thing tried. WARP is then the last identity left, and
+    // skipping it was a real bug (measured: 0.4s 429 while a WARP IP was fresh).
     if (IP_BUCKET_TARGETS.has(u.origin)) {
       if (res.status === 429) await res.body?.cancel();
       const viaWarp = await warpAttempt(targetUrl, init, u, model);
@@ -1074,6 +1080,24 @@ export async function relayFetch(
     last = new Response(a.text, { status: a.res.status, headers: a.res.headers });
   };
 
+  // WARP FIRST (default): it is the cheapest identity for this gateway and the only
+  // one that spends no Vercel FOT.
+  //
+  // Measured 2026-11-19, kilo with the Vercel bucket spent - probe / real 227k turn:
+  //   WARP 1.72s / 7.20s | worker 2.79s / 9.49s | abasthan 3.88s / 7.64s
+  //   netlify 2.90s / 16.43s | clody 3.63s / 20.77s
+  // WARP wins on both axes, so paying a relay walk first buys nothing but latency.
+  //
+  // Safe to put first because it is still only ONE request: if WARP has no room it
+  // answers 429 immediately and the fleet walk proceeds exactly as before. Set
+  // BANSOS_EGRESS_ORDER=relay-first to restore the fleet-first order.
+  let warpTried = false;
+  if (IP_BUCKET_TARGETS.has(u.origin) && egressOrder() === "warp-first") {
+    warpTried = true;
+    const viaWarp = await warpAttempt(targetUrl, init, u, model);
+    if (viaWarp) return viaWarp;
+  }
+
   // The FIRST candidate goes alone: on a healthy fleet it is the one that
   // answers, and racing would spend a request from every other address's
   // budget for nothing.
@@ -1255,7 +1279,9 @@ export async function relayFetch(
       /* transport failure on the direct path: keep the relay's answer */
     }
   }
-  if (IP_BUCKET_TARGETS.has(u.origin)) {
+  // The post-walk fallback only when the order is relay-first. With warp-first the
+  // identity was already tried above, and repeating it would pay the same 429 twice.
+  if (!warpTried && IP_BUCKET_TARGETS.has(u.origin)) {
     const viaWarp = await warpAttempt(targetUrl, init, u, model);
     if (viaWarp) return viaWarp;
   }
@@ -1674,6 +1700,17 @@ export const FLEET_EXHAUSTED_HEADER = "x-bansos-fleet-exhausted";
 // `relay` per event (the watchdog's per-relay attribution, an incident review)
 // was reading the wrong relay.
 export const RELAY_USED_HEADER = "x-bansos-relay-used";
+
+/**
+ * The label used when the WARP egress answered instead of a relay.
+ *
+ * WARP is a real client identity with its own quota, so attributing its answers to
+ * the CONFIGURED RELAY is wrong: it makes `/bansos/relay` and the activity log claim
+ * a relay served traffic it never touched, and it hides the fact that WARP is
+ * carrying the session (observed 2026-11-19: 15 requests logged as
+ * `bansos-relay-yul1-aries` while the WARP path was the one answering).
+ */
+export const WARP_IDENTITY_LABEL = "warp";
 
 function markRelayUsed(res: Response, url: string): Response {
   if (!url) return res;

@@ -35,6 +35,14 @@ export const WARP_PROXY_URL = process.env.BANSOS_WARP_PROXY ?? "http://127.0.0.1
  * TCP connect per call would be a tax on the happy path.
  */
 const AVAILABLE_TTL_MS = 60_000;
+// A NEGATIVE answer is cached for much less time than a positive one.
+//
+// WARP is a local daemon that can be down at boot and up a second later, and the
+// bansos daemon starts with it. Caching "unavailable" for a full minute meant the
+// whole warp-first order silently did nothing for the first minute of every boot -
+// and because a negative was cached on the FIRST call, that one early miss decided
+// it (observed 2026-11-19: 15 requests all served by relays, zero WARP attempts).
+const AVAILABLE_NEGATIVE_TTL_MS = 5_000;
 let _available: { ok: boolean; until: number } | null = null;
 
 export async function warpAvailable(): Promise<boolean> {
@@ -42,7 +50,7 @@ export async function warpAvailable(): Promise<boolean> {
   const now = Date.now();
   if (_available && _available.until > now) return _available.ok;
   const ok = await probeProxy();
-  _available = { ok, until: now + AVAILABLE_TTL_MS };
+  _available = { ok, until: now + (ok ? AVAILABLE_TTL_MS : AVAILABLE_NEGATIVE_TTL_MS) };
   return ok;
 }
 
@@ -122,6 +130,33 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
  * (an IP carries ~7M tokens) while keeping a 429 storm from hammering the client.
  */
 const ROTATE_COOLDOWN_MS = 60_000;
+
+/**
+ * Where the WARP identity sits in the fallback order for a per-IP gateway.
+ *
+ * Measured 2026-11-19 on this host, against kilo with the Vercel bucket spent:
+ *
+ *   identity      probe (small)   real turn (~227k tok)
+ *   WARP              1.72s             7.20s
+ *   netlify           2.90s            16.43s
+ *   worker            2.79s             9.49s
+ *   clody             3.63s            20.77s
+ *   abasthan          3.88s             7.64s
+ *
+ * So WARP is both the fastest identity and the only one that costs no Vercel FOT.
+ * `warp-first` therefore puts it ahead of the fleet, and the fleet becomes the
+ * fallback instead of the default. `relay-first` restores the old behaviour.
+ *
+ * Default is `warp-first`: it is measured cheaper on both axes, and the fleet is
+ * still there when WARP's own quota runs out.
+ */
+export type EgressOrder = "warp-first" | "relay-first";
+
+export function egressOrder(): EgressOrder {
+  // Read the env at CALL time, never cached: a test harness sets it per test, and a
+  // cached value would freeze whatever the process started with.
+  return process.env.BANSOS_EGRESS_ORDER === "relay-first" ? "relay-first" : "warp-first";
+}
 let _lastRotate = 0;
 
 export async function rotateWarpIfDue(): Promise<{ rotated: boolean; ip?: string }> {
