@@ -159,6 +159,34 @@ export function clampMaxTokens(
 
 export { pickSmartDefaultModel };
 
+/**
+ * Build the exact bytes sent upstream for one attempt.
+ *
+ * There are four call sites that need this (the main loop, the shaped-retry, the zen
+ * stage helper, and the parked-model branch), and writing it out each time produced a
+ * real bug: the parked branch omitted `chatToResponsesBody`, so on a `responses`-wire
+ * model it sent a chat body to a responses endpoint. That path only runs when a model is
+ * parked, which is precisely when nobody is watching it.
+ *
+ * One function, one place to be right.
+ */
+function buildOutbound(
+  current: { upstreamId?: string; id: string; wireApi?: string; maxTokens?: number },
+  upstream: { transformRequestBody?: (b: Record<string, unknown>, m: never) => Record<string, unknown> },
+  sanitizedBody: Record<string, unknown>,
+  responsesWire: boolean,
+): string {
+  const wireId = current.upstreamId ?? current.id;
+  const attemptBody = clampMaxTokens(
+    { ...sanitizedBody, model: wireId },
+    { maxTokens: current.maxTokens ?? 0 },
+  );
+  const transformedBody = upstream.transformRequestBody
+    ? upstream.transformRequestBody(attemptBody, current as never)
+    : attemptBody;
+  return JSON.stringify(responsesWire ? chatToResponsesBody(transformedBody, wireId) : transformedBody);
+}
+
 // reject a malformed relay url here, not at use time (it is fetched on every egress)
 function applyRelayMutation(
   initialState: RelayState,
@@ -2393,12 +2421,15 @@ async function runChatForward(
         ? currentUpstream.responsesUrl
         : currentUpstream.chatUrl;
       if (isPerAddressMetered(parkedUrl)) {
-        const wireId = current.upstreamId ?? current.id;
-        const parkedBody = clampMaxTokens({ ...sanitizedBody, model: wireId }, current);
-        const parkedTransformed = currentUpstream.transformRequestBody
-          ? currentUpstream.transformRequestBody(parkedBody, current)
-          : parkedBody;
-        const parkedOutbound = JSON.stringify(parkedTransformed);
+        // Same builder as the main loop: this branch used to hand-roll the body and
+        // silently skipped the responses-wire conversion, which sent a chat body to a
+        // responses endpoint whenever a `responses` model was parked.
+        const parkedOutbound = buildOutbound(
+          current,
+          currentUpstream,
+          sanitizedBody,
+          current.wireApi === "responses" && !!currentUpstream.responsesUrl,
+        );
         const parkedHeaders = new Headers({
           "content-type": "application/json",
           ...currentUpstream.requestHeaders(current, req.headers as Record<string, string | string[] | undefined>),
