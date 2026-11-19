@@ -114,6 +114,11 @@ const PENALTY_MS = 5 * 60_000;
 const TRANSIENT_PENALTY_MS = 15_000;
 const TRANSIENT_UPSTREAM_429 = /temporarily rate-limited upstream|temporarily rate limited/i;
 
+/** Did this 429 come from the pool-wide provider throttle (not a spent address)? */
+function isTransientPool429(bodyText: string): boolean {
+  return TRANSIENT_UPSTREAM_429.test(bodyText);
+}
+
 const QUOTA_PENALTY_MIN_MS = 10 * 60_000;
 const QUOTA_PENALTY_MAX_MS = 6 * 60 * 60_000;
 const PREFER_MS = 2 * 60_000;
@@ -1209,6 +1214,20 @@ export async function relayFetch(
     spentFamilies.add(relayFamily(candidates[0]!));
   }
   if (first.kind === "ok") return markRelayUsed(first.res, first.url);
+
+  // A transient pool 429 on the first candidate is a verdict about the POOL, not about
+  // that address: measured 2026-11-19, when the first candidate answered
+  // "temporarily rate-limited upstream", 4 of 4 other families answered 429 in the
+  // same round (2/2 rounds where the first was 429). Probing the rest then buys
+  // nothing and only spends the deadline - the 6-8s failures users saw.
+  //
+  // The direct fetch and the WARP attempt still run: they are a DIFFERENT identity,
+    // and on kilo they are usually the ones that still have room.
+  // NOTE: this used to short-circuit the walk whenever the first candidate answered
+  // the pool-wide "temporarily rate-limited upstream" 429. Reverted on evidence:
+  // over 3 rounds where the first candidate was 429, the other families answered 200
+  // in 1 of them - the 429 is a hint about that address, not a verdict on the fleet.
+  // Skipping the walk would have converted a 200 into a 429.
 
   // WARP already proved it can serve this row: go straight there instead of
   // paying a walk we can predict.

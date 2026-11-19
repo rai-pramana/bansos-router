@@ -45,6 +45,7 @@ function relayCalls(calls: Call[]): Call[] {
 function stubFetch(
   reply: (url: string, n: number) => number,
   headersFor?: (url: string, status: number) => Record<string, string>,
+  bodyFor?: (url: string, status: number) => string,
 ): { calls: Call[]; restore: () => void } {
   const calls: Call[] = [];
   const original = globalThis.fetch;
@@ -58,7 +59,9 @@ function stubFetch(
     // test, and letting it consume the reply script would shift the fixture's counter.
     if (url.includes("ipify")) return new Response("203.0.113.7", { status: 200 });
     const status = reply(url, calls.length);
-    return new Response(status === 200 ? '{"ok":true}' : '{"error":{"type":"FreeUsageLimitError"}}', {
+    const fallbackBody =
+      status === 200 ? '{"ok":true}' : '{"error":{"type":"FreeUsageLimitError"}}';
+    return new Response(bodyFor?.(url, status) ?? fallbackBody, {
       status,
       headers: Object.assign(
         { "content-type": "application/json" },
@@ -621,13 +624,36 @@ test("a spread lane without a per-address row still rotates every request", asyn
     restore();
   }
 });
+// When the first candidate answers the pool-wide provider throttle the walk still runs:
+// measured over 3 such rounds, the other families answered 200 in 1 of them, so that
+// 429 is a hint about the address, not a verdict about the fleet.
+test("a pool-wide 429 on the first candidate still walks the fleet", async () => {
+  const fleet = Array.from({ length: 6 }, (_, i) => `https://r${i + 1}.example`);
+  const TRANSIENT =
+    '{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"baidu/ernie-5.5-flash-preview:free is temporarily rate-limited upstream. Please retry"}}}';
+  const { calls, restore } = stubFetch(
+    (url) => (url === fleet[0] ? 429 : 200),
+    () => ({}),
+    (url) => (url === fleet[0] ? TRANSIENT : '{"ok":true}'),
+  );
+  try {
+    const res = await relayFetch(
+      state(fleet[0]!, fleet.slice(1)),
+      "https://api.kilo.ai/api/gateway/chat/completions",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: '{"model":"baidu/ernie-5.5-flash-preview:free"}',
+      },
+    );
+    assert.equal(res.status, 200);
+    const tried = relayCalls(calls).filter((c) => c.url.includes("example")).length;
+    assert.ok(tried >= 2, `the walk must continue past the first 429, tried ${tried}`);
+  } finally {
+    restore();
+  }
+});
 
-// The first window is short so a dry fleet fails fast instead of hanging (the
-// measured max was 50s). That makes the walk give up while good addresses are
-// still untried, so one extra window buys the success rate back at bounded cost.
-// The other half of the contract: once the fleet IS known to be mostly spent, the
-// walk probes with a tiny body so a refusal costs 0.6s instead of the upload of a
-// real turn. Without this the cheap-refusal win is lost exactly when it matters.
 test("once refusals accumulate, later candidates are probed with a tiny body", async () => {
   // The gate opens on EVIDENCE, and evidence accumulates DURING a walk: the first
   // candidate proves the family refuses, and everything after it is probed cheaply so
