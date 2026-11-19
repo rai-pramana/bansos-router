@@ -118,6 +118,10 @@ const LAST_GOOD_MS = 30 * 60_000;
 // 2026-11-19: 1.7s sticky vs 3.1s spread. Five keeps the connection warm and
 // leaves the row alive.
 const IP_BUCKET_STICKY_USES = 5;
+
+// Concurrent requests one sticky address may carry. A MoA turn issues 3 at once;
+// letting them share the head spends it and forces two of them to walk.
+const IP_BUCKET_STICKY_CONCURRENCY = 1;
 // Two alternates: enough to cross a dead region, small enough that a global 429
 // (every relay spent) does not turn into a stampede of probes per request.
 const MAX_ALTERNATES = 2;
@@ -229,6 +233,14 @@ function quotaPenaltyMs(res: Response, bodyText: string): number {
 let _preferred: { url: string; until: number; origin?: string } | null = null;
 // origin -> the relay that served it most recently, used for walk ORDER only
 const _lastGood = new Map<string, { url: string; until: number; count: number }>();
+// Requests currently in flight per relay URL.
+//
+// Sticky is what makes the connection warm, but it is chosen per-request with no
+// knowledge of other requests in flight. A MoA turn is THREE concurrent
+// requests, so all three picked the same sticky head, one was served and the
+// other two spent the same address into a 429 and had to walk - measured
+// 2026-11-19: rounds of 3, 2/12 failed taking 17s and 19s.
+const _inflight = new Map<string, number>();
 // A daemon restart forgets which relay was serving, so the first request after a
 // restart starts on the pinned/active relay again and pays a round-trip to
 // relearn that its row is spent. The map is small and stable - one entry per
@@ -565,10 +577,18 @@ function relayCandidates(state: RelayState, now: number, target?: URL, model?: s
   // row alive. opencode's lanes keep rotating per request - their rows are deep.
   const ipBucket = target ? IP_BUCKET_TARGETS.has(target.origin) : false;
   const lastGood = target ? _lastGood.get(target.origin) : undefined;
+  // Concurrency-aware sticky: one address serves one request at a time.
+  //
+  // Without this the sticky head collects every concurrent request from the same
+  // turn (MoA sends 3), and all but one spend it into a 429. Above the cap the
+  // list simply falls through to the rotation below, so the second and third
+  // concurrent requests land on different addresses.
+  const stickyBusy = lastGood ? (_inflight.get(lastGood.url) ?? 0) >= IP_BUCKET_STICKY_CONCURRENCY : false;
   if (
     (!spread || ipBucket) &&
     lastGood &&
     lastGood.until > now &&
+    !stickyBusy &&
     (ipBucket || lastGood.count < IP_BUCKET_STICKY_USES) &&
     state.relays.some((r) => r.url === lastGood.url)
   ) {
@@ -580,7 +600,11 @@ function relayCandidates(state: RelayState, now: number, target?: URL, model?: s
   const ranked = rankedRelays();
   for (const u of ranked) push(u);
   for (const r of state.relays) push(r.url);
-  if (spread && !(ipBucket && lastGood && lastGood.until > now && lastGood.count < IP_BUCKET_STICKY_USES) && out.length > 1) {
+  if (
+    spread &&
+    !(ipBucket && lastGood && lastGood.until > now && !stickyBusy && lastGood.count < IP_BUCKET_STICKY_USES) &&
+    out.length > 1
+  ) {
     // Rotate the list so consecutive requests start on a different relay.
     // The cursor is per (origin, model): each model has its own daily bucket
     // per address, so two different models must not share one rotation
@@ -730,6 +754,7 @@ export async function relayFetch(
 
   const attempt = async (url: string, probe = false): Promise<Attempt> => {
     let res: Response;
+    _inflight.set(url, (_inflight.get(url) ?? 0) + 1);
     try {
       // A probe deliberately sends the SMALLEST possible body for the same model.
       //
@@ -746,8 +771,10 @@ export async function relayFetch(
       res = await relayOnce(url, u, probe ? probeInit(init) : init, probe ? null : packed);
     } catch {
       // Transport failure (dead deployment, DNS, reset).
+      _inflight.set(url, Math.max(0, (_inflight.get(url) ?? 1) - 1));
       return { kind: "transport", url };
     }
+    _inflight.set(url, Math.max(0, (_inflight.get(url) ?? 1) - 1));
     if (!RETRY_STATUS.has(res.status) && !isRelayRefusal(res.status)) {
       return { kind: "ok", url, res };
     }
@@ -987,10 +1014,21 @@ export async function relayFetch(
     const extra = allCandidates
       .slice(from, from + walkBudget)
       .filter((c) => !penalized(c, Date.now(), u, model));
+    // The extra window is bounded by the clock as well. It exists to rescue a
+    // request, not to extend a doomed one: without a deadline the second window
+    // re-paid the same per-candidate cost and the failure grew back to 17-19s
+    // (measured 2026-11-19, rounds of 3 concurrent requests).
+    const deadline = Date.now() + FAILED_WALK_DEADLINE_MS;
     for (const c of extra) {
-      const a = await attempt(c);
-      record(a);
-      if (a.kind === "ok") return markRelayUsed(a.res, a.url);
+      if (Date.now() > deadline) break;
+      const p = await probeFor(c);
+      if (p.kind === "ok") {
+        const real = await attempt(c);
+        record(real);
+        if (real.kind === "ok") return markRelayUsed(real.res, real.url);
+        continue;
+      }
+      record(p);
     }
   }
   // The fleet could not serve it and the reason was a spent allowance. The local
