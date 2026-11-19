@@ -187,6 +187,25 @@ function buildOutbound(
   return JSON.stringify(responsesWire ? chatToResponsesBody(transformedBody, wireId) : transformedBody);
 }
 
+/**
+ * Build the upstream headers for one attempt.
+ *
+ * The same three lines appeared four times (mirror, stage, parked model, main loop).
+ * Header building is the kind of code where a divergence is silent and expensive - a
+ * missing `content-type` or a dropped auth header surfaces as an upstream 4xx that looks
+ * like a quota problem. One function, one place to be right.
+ */
+function buildUpstreamHeaders(
+  upstream: { requestHeaders: (m: never, h: Record<string, string | string[] | undefined>) => Record<string, string> },
+  model: never,
+  incoming: Record<string, string | string[] | undefined>,
+): Headers {
+  return new Headers({
+    "content-type": "application/json",
+    ...upstream.requestHeaders(model, incoming),
+  });
+}
+
 // reject a malformed relay url here, not at use time (it is fetched on every egress)
 function applyRelayMutation(
   initialState: RelayState,
@@ -1575,10 +1594,11 @@ async function tryZenMirrorOnce(
   requestStartedAt: number,
   raceSignal?: AbortSignal,
 ): Promise<Response | null> {
-  const headers = new Headers({
-    "content-type": "application/json",
-    ...mirror.upstream.requestHeaders(model, req.headers as Record<string, string | string[] | undefined>),
-  });
+  const headers = buildUpstreamHeaders(
+    mirror.upstream,
+    model as never,
+    req.headers as Record<string, string | string[] | undefined>,
+  );
   // The body keeps the client's model id; the mirror's transport maps it to
   // the upstream's own id. The candidate id is written directly here: the
   // transport's own mapping always picks the FIRST candidate, but this call
@@ -1868,16 +1888,20 @@ async function tryZenStage(
 
   const responsesWire = model.wireApi === "responses" && !!stage.upstream.responsesUrl;
   const outboundUrl = responsesWire ? stage.upstream.responsesUrl! : stage.upstream.chatUrl;
-  const headers = new Headers({
-    "content-type": "application/json",
-    ...stage.upstream.requestHeaders(model, req.headers as Record<string, string | string[] | undefined>),
-  });
+  const headers = buildUpstreamHeaders(
+    stage.upstream,
+    model as never,
+    req.headers as Record<string, string | string[] | undefined>,
+  );
   // `model.id` is what the CALLER asked for; a labeled entry (zen-stage/<id>)
   // must put the bare id on the wire or the stage answers "Model is unavailable".
   const wireId = model.upstreamId ?? model.id;
   const transformedBody = stage.upstream.transformRequestBody
-    ? stage.upstream.transformRequestBody({ ...sanitizedBody, model: wireId }, model)
-    : { ...sanitizedBody, model: wireId };
+    ? stage.upstream.transformRequestBody(
+        clampMaxTokens({ ...sanitizedBody, model: wireId }, model),
+        model,
+      )
+    : clampMaxTokens({ ...sanitizedBody, model: wireId }, model);
   let outboundBody = JSON.stringify(
     responsesWire ? chatToResponsesBody(transformedBody, wireId) : transformedBody,
   );
@@ -2430,10 +2454,11 @@ async function runChatForward(
           sanitizedBody,
           current.wireApi === "responses" && !!currentUpstream.responsesUrl,
         );
-        const parkedHeaders = new Headers({
-          "content-type": "application/json",
-          ...currentUpstream.requestHeaders(current, req.headers as Record<string, string | string[] | undefined>),
-        });
+        const parkedHeaders = buildUpstreamHeaders(
+          currentUpstream,
+          current as never,
+          req.headers as Record<string, string | string[] | undefined>,
+        );
         const viaIdentity = await tryNonFleetIdentities(
           parkedUrl,
           { method: "POST", headers: parkedHeaders, body: parkedOutbound },
@@ -2541,10 +2566,11 @@ async function runChatForward(
       transientError = stageVerdictError(stageVerdict, transientError);
     }
 
-    const headers = new Headers({
-      "content-type": "application/json",
-      ...currentUpstream.requestHeaders(current, req.headers as Record<string, string | string[] | undefined>),
-    });
+    const headers = buildUpstreamHeaders(
+      currentUpstream,
+      current as never,
+      req.headers as Record<string, string | string[] | undefined>,
+    );
     // responses-wire model: body/reply translated at the edges so the pipeline only sees chat
     const responsesWire = current.wireApi === "responses" && !!currentUpstream.responsesUrl;
     const outboundUrl = responsesWire ? currentUpstream.responsesUrl! : currentUpstream.chatUrl;
