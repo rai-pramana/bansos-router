@@ -4,7 +4,13 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { BANSOS_DIR, RELAY_STATE_FILE, readJson, writeJsonAtomic } from "../daemon/state";
-import { WARP_PROXY_URL, egressOrder, rotateWarpInBackground, warpAvailable } from "./warp.js";
+import {
+  WARP_PROXY_URL,
+  egressOrder,
+  noteWarpServed,
+  rotateWarpInBackground,
+  warpAvailable,
+} from "./warp.js";
 
 // only known keyless upstream origins may be targeted via the relay; each entry must equal an upstream chatUrl origin
 // must match each upstream's base-URL origin: LLM7_BASE_URL is
@@ -160,7 +166,14 @@ const IP_BUCKET_WALK_ALTERNATES = 4;
 // Counting candidates was not enough: each refused candidate cost seconds because
 // the upstream reads the whole body before answering 429, so five candidates still
 // produced 16-29s failures. The caller experiences a clock, not a count.
-const FAILED_WALK_DEADLINE_MS = 8_000;
+//
+// 4s, not 8. Measured 2026-11-19 on a fully spent fleet: a probe to a refusing relay
+// costs ~0.6s (small body), so 4s still allows ~6 attempts after the first -
+// comfortably more than the 5 candidates a per-address walk uses, plus the extra
+// window. What 8s bought beyond that was only extra waiting on a fleet that was
+// going to refuse anyway; the caller cannot tell a slow turn from a broken one, so
+// the shorter ceiling is the better failure.
+const FAILED_WALK_DEADLINE_MS = 4_000;
 
 /**
  * Try the request through the WARP egress, and rotate its identity if that IP is
@@ -183,6 +196,7 @@ async function warpAttempt(
   if (!(await warpAvailable())) return null;
   const serve = (res: Response): Response => {
     signalWarpServed(u.origin, model);
+    noteWarpServed();
     return markRelayUsed(res, WARP_IDENTITY_LABEL);
   };
 

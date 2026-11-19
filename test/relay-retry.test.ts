@@ -400,6 +400,33 @@ test("warp egress is disabled by env and its served marker expires", async () =>
   resetWarpServed();
 });
 
+// A single spent answer is not a spent IP: measured 2026-11-19, the WARP IP answered
+// 200 again 6 SECONDS after being drained to 429. Rotating on the first 429 would
+// burn a registration (and ~9s of warp-cli) for a window that closes by itself.
+test("one spent WARP answer does not start a rotation", async () => {
+  const { rotateWarpInBackground, warpRotating, warpStrikes, resetWarpRotateClock, noteWarpServed } =
+    await import("../src/relay/warp.js");
+  resetWarpRotateClock();
+  rotateWarpInBackground();
+  assert.equal(warpRotating(), false, "the first strike must not rotate");
+  assert.equal(warpStrikes(), 1, "but it must be counted");
+  // A success clears the evidence.
+  noteWarpServed();
+  assert.equal(warpStrikes(), 0, "a served request clears the strikes");
+  resetWarpRotateClock();
+});
+
+test("repeated spent answers accumulate toward a rotation", async () => {
+  const { rotateWarpInBackground, warpStrikes, resetWarpRotateClock } = await import(
+    "../src/relay/warp.js"
+  );
+  resetWarpRotateClock();
+  rotateWarpInBackground();
+  rotateWarpInBackground();
+  assert.equal(warpStrikes(), 2, "two strikes so far, still below the threshold");
+  resetWarpRotateClock();
+});
+
 test("background rotation never runs warp-cli while disabled, and never blocks", async () => {
   const { rotateWarpInBackground, resetWarpRotateClock, warpRotating } = await import(
     "../src/relay/warp.js"

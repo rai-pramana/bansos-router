@@ -161,6 +161,25 @@ let _lastRotate = 0;
 let _rotating = false;
 
 /**
+ * Consecutive 429s from WARP before rotating, and how recently they must have
+ * happened.
+ *
+ * A single spent answer is NOT a reason to burn a registration. Measured 2026-11-19
+ * on this host: after draining the WARP IP to 429, it answered 200 again **6 seconds
+ * later** without any rotation. kilo's per-IP window for this model is short, so a
+ * 429 means "not this second", not "not this IP".
+ *
+ * Rotation exists for the other case: the IP stays spent across many turns, which is
+ * what a long session or a much bigger daily budget would produce. Requiring
+ * REPEATED evidence separates the two, and it means the common case (a brief refill)
+ * never pays a 9s re-registration.
+ */
+const ROTATE_AFTER_STRIKES = 3;
+const ROTATE_STRIKE_WINDOW_MS = 120_000;
+let _strikes = 0;
+let _strikeWindowStart = 0;
+
+/**
  * Rotate in the BACKGROUND, so no caller pays for it.
  *
  * Rotation costs ~9s (delete registration -> register -> reconnect -> verify). Doing
@@ -180,7 +199,16 @@ let _rotating = false;
 export function rotateWarpInBackground(): void {
   if (process.env.BANSOS_WARP_EGRESS === "0") return;
   if (_rotating) return; // one at a time; a queue would only delay the next turn
-  if (Date.now() - _lastRotate < ROTATE_COOLDOWN_MS) return;
+  const now = Date.now();
+  if (now - _strikeWindowStart > ROTATE_STRIKE_WINDOW_MS) {
+    _strikeWindowStart = now;
+    _strikes = 0;
+  }
+  _strikes += 1;
+  // One spent second is not a spent IP: see ROTATE_AFTER_STRIKES.
+  if (_strikes < ROTATE_AFTER_STRIKES) return;
+  _strikes = 0;
+  if (now - _lastRotate < ROTATE_COOLDOWN_MS) return;
   _lastRotate = Date.now();
   _rotating = true;
   void (async () => {
@@ -203,4 +231,21 @@ export function warpRotating(): boolean {
 export function resetWarpRotateClock(): void {
   _lastRotate = 0;
   _rotating = false;
+  _strikes = 0;
+  _strikeWindowStart = 0;
+}
+
+/** How many consecutive spend-strikes have accumulated (test/ops hook). */
+export function warpStrikes(): number {
+  return _strikes;
+}
+
+/**
+ * WARP answered. Clear the strikes: the evidence that mattered was "this IP stays
+ * spent", and it just stopped being true. Without this a long session with one bad
+ * minute would rotate on strikes collected hours apart.
+ */
+export function noteWarpServed(): void {
+  _strikes = 0;
+  _strikeWindowStart = 0;
 }
