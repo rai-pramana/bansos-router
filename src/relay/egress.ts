@@ -123,12 +123,12 @@ const TRANSIENT_PENALTY_MS = 15_000;
  * hour on the strength of one line, so the transient verdict is capped here instead.
  */
 const TRANSIENT_PENALTY_MAX_MS = 60_000;
+/**
+ * The pool-wide provider throttle: a 429 that says the PROVIDER is busy, not that this
+ * address spent its row. Read the regex directly at each use site; a wrapper function was
+ * defined but never called, which is how a helper becomes a lie about the code's shape.
+ */
 const TRANSIENT_UPSTREAM_429 = /temporarily rate-limited upstream|temporarily rate limited/i;
-
-/** Did this 429 come from the pool-wide provider throttle (not a spent address)? */
-function isTransientPool429(bodyText: string): boolean {
-  return TRANSIENT_UPSTREAM_429.test(bodyText);
-}
 
 const QUOTA_PENALTY_MIN_MS = 10 * 60_000;
 const QUOTA_PENALTY_MAX_MS = 6 * 60 * 60_000;
@@ -1608,6 +1608,20 @@ export async function relayFetch(
   //
     // It reports `transport`, which is the honest shape: the relay did not answer in
     // time, so it carries no Response and the walk continues to the next candidate.
+  // Is a cheap room-check worth paying before the real body?
+  //
+  // A REFUSED attempt costs its whole upload - measured 2026-11-20 on this host with a
+  // 200 KB body: 2.50s full body vs 0.47s probe against the same spent relay, a 5x
+  // difference. A probe that SUCCEEDS costs an extra round trip (probe + real = 5.58s
+  // vs 2.46s real-only, measured 2026-11-19), so it is only worth paying once refusals
+  // have actually been observed for this row.
+  //
+  // Computed HERE, before the first candidate, because the first candidate used to
+  // send the full body unconditionally - on a spent row that is the single most
+  // expensive step of the whole request.
+  const probeWorthIt = quotaRejectedCount(u, model) >= PROBE_EVIDENCE_BAR;
+  const probeLabelled = (IP_BUCKET_TARGETS.has(u.origin) || spread) && probeWorthIt;
+
   let firstTimer: ReturnType<typeof setTimeout> | undefined;
   // The race cannot cancel its loser, so the loser's work has to be adopted.
   //
@@ -1619,7 +1633,7 @@ export async function relayFetch(
   // A late attempt is not wasted silently: its verdict is still evidence, so a quota
   // refusal is recorded (it tells us the address is spent), while a late SUCCESS is
   // simply cancelled - we cannot serve it to the caller any more.
-  let lateAttempt: Promise<Attempt> | null = attempt(candidates[0]!);
+  let lateAttempt: Promise<Attempt> | null = probeLabelled ? probeFor(candidates[0]!) : attempt(candidates[0]!);
   let first: Attempt;
   try {
     first = await Promise.race<Attempt>([
@@ -1657,7 +1671,22 @@ export async function relayFetch(
   if (first.kind === "quota" && IP_BUCKET_TARGETS.has(u.origin)) {
     spentFamilies.add(relayFamily(candidates[0]!));
   }
-  if (first.kind === "ok") return markRelayUsed(first.res, first.url);
+  // A PROBE that answered is only evidence, never the answer: its body is a 4-token
+  // completion for a 1-token prompt. Sending the real body to that same address is
+  // what turns "this relay has room" into an actual reply. Returning the probe
+  // response here would hand the caller a truncated non-answer that LOOKS successful.
+  if (first.kind === "ok") {
+    if (!probeLabelled) return markRelayUsed(first.res, first.url);
+    try {
+      await first.res.body?.cancel();
+    } catch {
+      /* already consumed */
+    }
+    const real = await attempt(candidates[0]!);
+    record(real);
+    if (real.kind === "ok") return markRelayUsed(real.res, real.url);
+    first = real;
+  }
 
   // Does the refusal already prove the WHOLE pool is closed?
   //
@@ -1768,7 +1797,9 @@ export async function relayFetch(
   // evidence for that, and it is cheap to be wrong - a probe on a healthy family
   // costs one extra round trip, while no probe on a spent one costs a full 890 KB
   // upload per candidate.
-  const probeWorthIt = quotaRejectedCount(u, model) >= PROBE_EVIDENCE_BAR;
+  //
+  // `probeWorthIt` is computed ABOVE (before the first candidate) so the same
+  // decision covers the head of the walk and its tail; it is not recomputed here.
   // Racing stays gated on majority evidence, NOT on the origin.
   //
   // It looks free to race a per-address 429 - the refusal itself costs nothing -
@@ -1781,7 +1812,7 @@ export async function relayFetch(
   // reason the sequential walk does: a refused candidate pays its whole upload
   // before it answers 429 (0.56s at 20 tokens vs 3.27s at 227k), and on a 338 KB zen
   // turn racing thirteen full bodies is the exact cost this gate exists to avoid.
-  const raceProbes = (IP_BUCKET_TARGETS.has(u.origin) || spread) && probeWorthIt;
+  const raceProbes = probeLabelled;
   const rest = candidates.slice(1);
   if (rest.length > 0 && raceable) {
     const attempts: Attempt[] = [];
@@ -1850,7 +1881,7 @@ export async function relayFetch(
     // PROBE_EVIDENCE_BAR distinct addresses already refused for this row, which
     // keeps the 3.12s probe tax off a healthy family (probe+real 5.58s vs real
     // only 2.46s) and pays it only where refusals have already been observed.
-    const probeWalk = (IP_BUCKET_TARGETS.has(u.origin) || spread) && probeWorthIt;
+    const probeWalk = probeLabelled;
     // The FAMILY skip is a different claim from probing, and for the opencode
     // deployments it is not supported by measurement.
     //
