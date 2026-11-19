@@ -566,6 +566,93 @@ async function fetchWithWalkDeadline(
   }
 }
 
+/**
+ * Is this target's daily quota keyed on something other than the egress address?
+ *
+ * zen production is: its edge does not forward x-real-ip, so the limiter keys the
+ * daily row on the literal "unknown" and every anonymous OpenCode user on the
+ * internet shares it. That is why the stage deployment exists (its own database =
+ * its own bucket) and why no relay, WARP IP, or house IP can escape a spent
+ * production pool.
+ *
+ * Measured 2026-11-19 23:52 WITA: 223/223 relays answered 429 for
+ * deepseek-v4.1-flash-free while house IP and WARP answered 429 in 0.43-0.63s with
+ * the SAME Retry-After pointing at 00:00 UTC.
+ *
+ * zen-stage is deliberately NOT included: it is a separate deployment with its own
+ * database, so its rows are genuinely per-address and a walk there can find room.
+ */
+function zenPoolIsGlobal(u: URL): boolean {
+  return u.origin === "https://opencode.ai";
+}
+
+/** Distinct addresses that must have refused before a pool-wide verdict is trusted. */
+// A deliberate floor, not a guess: the measured pool-wide state has 223 relays all
+// refusing (and 3 independent identities agreeing), while the "one address's bucket
+// is spent" case that must NOT be short-circuited has only a handful. Setting this
+// too low converted a legitimate "walk finds room at candidate 5" test into a
+// closed-pool verdict - which is exactly the wrong-verdict failure this guard has to
+// avoid. 8 refuses entries earned across separate requests before the walk is cut.
+const POOL_WIDE_EVIDENCE_MIN = 8;
+
+/** A Retry-After at least this long points at a daily refill, not a burst window. */
+const POOL_WIDE_MIN_WINDOW_MS = 6 * 60 * 60_000;
+
+/**
+ * Does this Retry-After name a DAILY refill moment?
+ *
+ * A burst throttle answers with seconds and clears on its own, so walking it is
+ * correct and ending the walk would hide real capacity. A daily free-tier bucket
+ * answers with hours and stays closed until the reset instant. Only the second is
+ * evidence that no egress identity can escape.
+ */
+function retryAfterLooksDaily(header: string | null): boolean {
+  if (!header) return false;
+  const secs = Number.parseInt(header.trim(), 10);
+  if (!Number.isFinite(secs) || secs <= 0) return false;
+  return secs * 1000 >= POOL_WIDE_MIN_WINDOW_MS;
+}
+
+/**
+ * Remember that a target's pool refused an identity while its daily window is
+ * still hours away.
+ *
+ * The relay layer has no logger, so this counter is how the daemon and the ops
+ * tooling learn that a walk was cut short by a pool-wide verdict rather than by
+ * its clock. It is read through `poolWideRefusalsForTest`.
+ */
+const _poolWideRefusals = new Map<string, number>();
+
+function notePoolWideRefusal(origin: string, model?: string): void {
+  const key = `${origin}|${model ?? ""}`;
+  _poolWideRefusals.set(key, (_poolWideRefusals.get(key) ?? 0) + 1);
+}
+
+/** Test/ops hook: how many walks a pool-wide verdict ended, per (origin, model). */
+export function poolWideRefusalsForTest(): ReadonlyMap<string, number> {
+  return _poolWideRefusals;
+}
+
+/** Test/ops hook: the pool-wide verdict this refusal would earn. */
+export function poolWideVerdictForTest(
+  targetUrl: string,
+  status: number,
+  retryAfterHeader: string | null,
+  refusedAddresses: number,
+): boolean {
+  try {
+    const u = new URL(targetUrl);
+    return (
+      status === 429 &&
+      zenPoolIsGlobal(u) &&
+      retryAfterLooksDaily(retryAfterHeader) &&
+      refusedAddresses >= POOL_WIDE_EVIDENCE_MIN
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Test/ops hook: the penalty this 429 would earn. */
 export function penaltyForTest(res: Response, bodyText: string): number {
   return quotaPenaltyMs(res, bodyText);
@@ -1475,7 +1562,19 @@ export async function relayFetch(
     zenPoolIsGlobal(u) &&
     retryAfterLooksDaily(first.res.headers.get("retry-after")) &&
     quotaRejectedCount(u, model) + 1 >= POOL_WIDE_EVIDENCE_MIN;
-
+  // Racing the rest is the right response, NOT skipping it.
+  //
+  // A refusal is free upstream (the limiter's check() throws before track(), so a
+  // rejected request spends no budget), and on a GLOBAL bucket every candidate
+  // shares the same row - so probing twelve of them costs exactly one row, the one
+  // they all share. On a per-address gateway racing would spend twelve rows, which
+  // is why the plain walk exists; on a global pool there is no such cost.
+  //
+  // Skipping outright was wrong and the suite caught it: a test where candidate 5
+  // answers 200 turned into a 429 because the walk had been cut. Racing keeps that
+  // 200 reachable while still bounding the wait to one round of RACE_WIDTH.
+  const zenPoolWide = poolWide;
+  if (zenPoolWide) notePoolWideRefusal(u.origin, model);
   // A transient pool 429 on the first candidate is a verdict about the POOL, not about
   // that address: measured 2026-11-19, when the first candidate answered
   // "temporarily rate-limited upstream", 4 of 4 other families answered 429 in the
@@ -1550,7 +1649,12 @@ export async function relayFetch(
   // a row is shallow: measured 2026-11-18, one Vercel address went 429 after 8
   // requests and recovered in 32s. Six workers would spend six rows to serve one
   // caller. Walking one at a time spends exactly the one that answers.
-  const raceable = first.kind === "quota" && fleetKnownSpent;
+  const raceable = first.kind === "quota" && (fleetKnownSpent || zenPoolWide);
+  // A raced candidate must PROBE when the row is known to be refusing, for the same
+  // reason the sequential walk does: a refused candidate pays its whole upload
+  // before it answers 429 (0.56s at 20 tokens vs 3.27s at 227k), and on a 338 KB zen
+  // turn racing thirteen full bodies is the exact cost this gate exists to avoid.
+  const raceProbes = (IP_BUCKET_TARGETS.has(u.origin) || spread) && probeWorthIt;
   const rest = candidates.slice(1);
   if (rest.length > 0 && raceable) {
     const attempts: Attempt[] = [];
@@ -1560,6 +1664,21 @@ export async function relayFetch(
       while (!served) {
         const i = next++;
         if (i >= rest.length) return;
+        // Probe first when the row is known to be refusing, then hand the real body
+        // to an address that said yes - the same two-step the sequential walk uses.
+        if (raceProbes) {
+          const p = await probeFor(rest[i]!);
+          record(p);
+          if (p.kind === "ok") {
+            const real = await attempt(rest[i]!);
+            attempts.push(real);
+            record(real);
+            if (real.kind === "ok") served = true;
+            continue;
+          }
+          attempts.push(p);
+          continue;
+        }
         const a = await attempt(rest[i]!);
         attempts.push(a);
         record(a);
