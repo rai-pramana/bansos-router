@@ -8,6 +8,7 @@ import {
   WARP_PROXY_URL,
   egressOrder,
   noteNonWarpServed,
+  noteWarpLatency,
   noteWarpServed,
   rotateWarpInBackground,
   warpAvailable,
@@ -141,6 +142,19 @@ const LAST_GOOD_MS = 30 * 60_000;
 // leaves the row alive.
 const IP_BUCKET_STICKY_USES = 5;
 
+/**
+ * What counts as a SLOW relay success.
+ *
+ * Measured 2026-11-19 across the fleet in one minute: 1.5s (hkg1), 2.8s (sin), 3.4s
+ * (fra1), 11.4s (syd1), 30.8s (iad1 - a 429 after 30s). The spread is per-request, not
+ * per-relay, so a sticky head that pins to whichever address answered last will happily
+ * pin to a 10s one while a 1.5s address sits idle.
+ *
+ * 4s is above a healthy turn (~2s) and below a visibly stalled one, so it does not
+ * churn on normal jitter.
+ */
+const SLOW_RELAY_MS = Number(process.env.BANSOS_SLOW_RELAY_MS ?? 4_000);
+
 // Concurrent requests one sticky address may carry. A MoA turn issues 3 at once;
 // letting them share the head spends it and forces two of them to walk.
 const IP_BUCKET_STICKY_CONCURRENCY = 1;
@@ -204,6 +218,20 @@ const PROBE_EVIDENCE_BAR = 3;
 const FAILED_WALK_DEADLINE_MS = Number(process.env.BANSOS_WALK_DEADLINE_MS ?? 8_000);
 
 /**
+ * How long the POST-WALK fallbacks may take, measured separately from the walk.
+ *
+ * The walk deadline bounds the fleet; it says nothing about how long a different
+ * identity needs. Sharing one number between them meant the fallbacks inherited an
+ * exhausted budget, and a zero budget used to fabricate a 429 without asking anyone.
+ *
+ * 20s is generous on purpose: this is the LAST identity available, and the cost of
+ * waiting is one slow turn, while the cost of giving up is a failed turn on capacity
+ * that was actually there. The house IP answers in ~1.8s and WARP in ~2.4s, so the
+ * ceiling is only reached when the upstream itself is stalling.
+ */
+const FALLBACK_BUDGET_MS = Number(process.env.BANSOS_FALLBACK_BUDGET_MS ?? 20_000);
+
+/**
  * Try the request through the WARP egress, and rotate its identity if that IP is
  * spent too.
  *
@@ -239,9 +267,12 @@ async function warpAttempt(
       FAILED_WALK_DEADLINE_MS);
 
   try {
+    const warpStartedAt = Date.now();
     const res = await proxied();
     if (res.status !== 429) {
       // Not a quota verdict: hand it back, the caller counts it as served.
+      // Record the measured latency so a degraded tunnel stops being paid for first.
+      noteWarpLatency(Date.now() - warpStartedAt);
       return serve(res);
     }
     await res.body?.cancel();
@@ -1155,7 +1186,7 @@ export async function relayFetch(
   // unusable: Body has already been read" at the caller's res.text() — every
   // exhausted retry turned into a 502 that hid the real upstream status.
   type Attempt =
-    | { kind: "ok"; url: string; res: Response }
+    | { kind: "ok"; url: string; res: Response; ms: number }
     | { kind: "quota"; url: string; res: Response; text: string }
     | { kind: "retry"; url: string; res: Response; text: string }
     | { kind: "refusal"; url: string }
@@ -1185,6 +1216,7 @@ export async function relayFetch(
 
   const attempt = async (url: string, probe = false): Promise<Attempt> => {
     let res: Response;
+    const attemptStartedAt = Date.now();
     _inflight.set(url, (_inflight.get(url) ?? 0) + 1);
     try {
       // A probe deliberately sends the SMALLEST possible body for the same model.
@@ -1233,7 +1265,7 @@ export async function relayFetch(
     }
     _inflight.set(url, Math.max(0, (_inflight.get(url) ?? 1) - 1));
     if (!RETRY_STATUS.has(res.status) && !isRelayRefusal(res.status)) {
-      return { kind: "ok", url, res };
+      return { kind: "ok", url, res, ms: Date.now() - attemptStartedAt };
     }
     if (isRelayRefusal(res.status)) {
       // A refusal is not a quota verdict and not a broken relay: it is a
@@ -1310,10 +1342,22 @@ export async function relayFetch(
       {
         const prev = _lastGood.get(u.origin);
         const same = prev && prev.url === a.url && prev.until > Date.now();
+        // A SLOW success is not a good relay to stay on.
+        //
+        // Measured 2026-11-19: one relay answered in 1.5s and another in 30.8s within
+        // the same minute, and a sticky head that kept the slow one turned 13
+        // consecutive requests into 11.5s each while a fast address was available. The
+        // stickiness exists to avoid a cold start, which is worth ~1s - not worth
+        // repeating a 10s answer five times.
+        //
+        // So a slow success resets the counter: the next request may still start here
+        // (it is the freshest known-good address), but it will not STAY after a second
+        // slow answer.
+        const slow = a.ms > SLOW_RELAY_MS;
         _lastGood.set(u.origin, {
           url: a.url,
           until: Date.now() + LAST_GOOD_MS,
-          count: same ? prev!.count + 1 : 1,
+          count: slow ? IP_BUCKET_STICKY_USES : same ? prev!.count + 1 : 1,
         });
         // Persist when the address changed, or once a minute to keep `until`
         // fresh across a restart. Not on every request: the file is tiny but the
@@ -1624,7 +1668,16 @@ export async function relayFetch(
   // because the walk can also die from transport errors while every quota is fine.
   if (quotaHit) {
     try {
-      const direct = await fetchBounded(targetUrl, init, remainingWalkBudget());
+      // The fallback gets its OWN budget, not what is left of the walk.
+      //
+      // Spending the remainder was wrong in a way that produced fake 429s: after a walk
+      // that used its whole 8s, the remainder is 0, and `fetchBounded` answered with a
+      // synthetic 429 ("egress budget exhausted") WITHOUT ASKING THE HOUSE IP AT ALL.
+      // Measured 2026-11-19: 22 of 98 429s were fabricated that way - a real capacity
+      // source reported as a rate limit, which is exactly the failure this work exists
+      // to remove. The house IP answers in ~1.8s, so a bounded attempt is affordable and
+      // infinitely more honest than refusing to ask.
+      const direct = await fetchBounded(targetUrl, init, FALLBACK_BUDGET_MS);
       if (direct.status !== 429) {
         // The house IP served while the fleet refused: the strongest possible
         // per-IP evidence, and the WARP rotator needs it. Without this stamp the
@@ -1645,7 +1698,11 @@ export async function relayFetch(
     const viaWarp = await warpAttempt(targetUrl, init, u, model);
     if (viaWarp) return viaWarp;
   }
-  const final = last ?? (await fetchBounded(targetUrl, init, remainingWalkBudget()));
+  // `last` is the upstream's own refusal, which is the honest answer to hand back.
+  // Only when NO attempt produced a response (all transport errors) is a direct fetch
+  // needed - and it gets the same own budget as the fallback above, for the same reason:
+  // a zero budget here fabricated a 429 instead of asking.
+  const final = last ?? (await fetchBounded(targetUrl, init, FALLBACK_BUDGET_MS));
   // Did the WHOLE fleet run out, or only the addresses this request happened
   // to try? The caller parks the model fleet-wide on a quota 429, so it must
   // know the difference: a 429 on 13 of 160 addresses is not exhaustion.
@@ -2072,6 +2129,9 @@ export const RELAY_USED_HEADER = "x-bansos-relay-used";
  */
 export const WARP_IDENTITY_LABEL = "warp";
 
+/** The house IP's own identity, used when the fleet is spent but this machine is not. */
+export const HOUSE_IDENTITY_LABEL = "house";
+
 function markRelayUsed(res: Response, url: string): Response {
   if (!url) return res;
   // A relay served this origin: the per-IP evidence the WARP rotator needs. Without
@@ -2228,3 +2288,50 @@ export function removeRelay(state: RelayState, url: string): RelayState {
 // the upstream's own row, so a stale file cannot close a lane for longer
 // than the upstream's own budget lasts.
 restoreQuotaEvidence();
+
+/**
+ * Try the NON-FLEET identities only: WARP, then this machine's own address.
+ *
+ * Used when a model is parked. A park is the daemon's own timing, not an upstream
+ * verdict, and it used to short-circuit the whole request: measured 2026-11-19, a
+ * parked kilo model answered 429 while BOTH the house IP and WARP answered 200 in the
+ * same minute. The park only knew that the fleet was spent, and the fleet is not the
+ * only capacity on a per-IP gateway.
+ *
+ * Deliberately does NOT walk the relay fleet: the park exists because that fleet is
+ * spent, so repeating it would pay the same refusals again. These two identities are
+ * different IPs with different buckets, which is the whole point.
+ *
+ * Returns null when neither identity produced a usable answer, so the caller keeps
+ * its own 429 and its own retry-after.
+ */
+export async function tryNonFleetIdentities(
+  targetUrl: string,
+  init: RequestInit,
+  model: string | undefined,
+): Promise<Response | null> {
+  let u: URL;
+  try {
+    u = new URL(targetUrl);
+  } catch {
+    return null;
+  }
+  if (!IP_BUCKET_TARGETS.has(u.origin)) return null;
+
+  const viaWarp = await warpAttempt(targetUrl, init, u, model);
+  if (viaWarp) return viaWarp;
+
+  // The house IP: its own bucket, ~1.8s, and the strongest per-IP evidence when it
+  // serves while the fleet refuses. `markRelayUsed` stamps `noteNonWarpServed()` for
+  // any non-WARP label, so the rotator sees this success.
+  try {
+    const direct = await fetchBounded(targetUrl, init, FALLBACK_BUDGET_MS);
+    if (direct.status !== 429) {
+      return markRelayUsed(direct, HOUSE_IDENTITY_LABEL);
+    }
+    await direct.body?.cancel();
+  } catch {
+    /* transport failure: fall through to the caller's own answer */
+  }
+  return null;
+}

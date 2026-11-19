@@ -245,10 +245,39 @@ const ROTATE_COOLDOWN_MS = 60_000;
  */
 export type EgressOrder = "warp-first" | "relay-first";
 
+/**
+ * WARP answers fast when healthy and 10-21s when the tunnel is degraded (measured
+ * 2026-11-19 over five consecutive requests: 21.2s, 14.1s, 11.0s, 1.8s, 5.1s - while
+ * the house IP stayed at 1.7-3.2s throughout). So "warp-first" is only correct while
+ * WARP is actually fast; on a degraded tunnel it adds seconds to every turn.
+ *
+ * This records the last measured WARP latency and lets the caller demote WARP below the
+ * relay fleet for a while after a slow answer. Slow and still-working is NOT the same as
+ * down: the identity still serves (so it must not be disabled), it just must not be
+ * paid for first.
+ */
+let _warpSlowUntil = 0;
+const WARP_SLOW_THRESHOLD_MS = 6_000;
+const WARP_SLOW_COOLDOWN_MS = 120_000;
+
+/** Note how long WARP took to answer; a slow answer demotes it for two minutes. */
+export function noteWarpLatency(ms: number): void {
+  if (ms >= WARP_SLOW_THRESHOLD_MS) _warpSlowUntil = Date.now() + WARP_SLOW_COOLDOWN_MS;
+}
+
+/** Is WARP currently too slow to pay for first? */
+export function warpIsSlow(): boolean {
+  return Date.now() < _warpSlowUntil;
+}
+
 export function egressOrder(): EgressOrder {
   // Read the env at CALL time, never cached: a test harness sets it per test, and a
   // cached value would freeze whatever the process started with.
-  return process.env.BANSOS_EGRESS_ORDER === "relay-first" ? "relay-first" : "warp-first";
+  const configured = process.env.BANSOS_EGRESS_ORDER === "relay-first" ? "relay-first" : "warp-first";
+  // A measured-slow WARP is demoted to the post-walk fallback, where it costs nothing
+  // when the fleet can serve and is still available when it cannot.
+  if (configured === "warp-first" && warpIsSlow()) return "relay-first";
+  return configured;
 }
 let _lastRotate = 0;
 let _rotating = false;

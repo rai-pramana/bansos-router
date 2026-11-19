@@ -46,8 +46,9 @@ import {
   quotaRefillInSeconds,
   FLEET_EXHAUSTED_HEADER,
   RELAY_USED_HEADER,
+  tryNonFleetIdentities,
   type RelayState,
-} from "../relay/egress";
+  } from "../relay/egress";
 import { ADAPTERS, buildSetupContext, findAdapter } from "../adapters";
 import { setToolTrimReporter } from "../upstreams/zen";
 import { harnessStatuses } from "../cli/doctor";
@@ -2376,6 +2377,45 @@ async function runChatForward(
         );
         if (mirrored) {
           return { response: mirrored, model: current, upstream: zenMirror.upstream, relay: servedBy(mirrored, "") };
+        }
+      }
+      // Before answering 429 from the park, try the identities the park knows nothing
+      // about: WARP and this machine's own address.
+      //
+      // A park records that the FLEET is spent, and the fleet is not the only capacity
+      // on a per-IP gateway. Measured 2026-11-19: a parked kilo model answered 429 while
+      // the house IP AND WARP both answered 200 in the same minute - the caller was
+      // refused a turn that two identities could have served.
+      //
+      // Only for per-IP metered upstreams: on a global bucket (zen) these identities share
+      // the same bucket, so trying them would only pay the same refusal again.
+      const parkedUrl = current.wireApi === "responses" && currentUpstream.responsesUrl
+        ? currentUpstream.responsesUrl
+        : currentUpstream.chatUrl;
+      if (isPerAddressMetered(parkedUrl)) {
+        const wireId = current.upstreamId ?? current.id;
+        const parkedBody = clampMaxTokens({ ...sanitizedBody, model: wireId }, current);
+        const parkedTransformed = currentUpstream.transformRequestBody
+          ? currentUpstream.transformRequestBody(parkedBody, current)
+          : parkedBody;
+        const parkedOutbound = JSON.stringify(parkedTransformed);
+        const parkedHeaders = new Headers({
+          "content-type": "application/json",
+          ...currentUpstream.requestHeaders(current, req.headers as Record<string, string | string[] | undefined>),
+        });
+        const viaIdentity = await tryNonFleetIdentities(
+          parkedUrl,
+          { method: "POST", headers: parkedHeaders, body: parkedOutbound },
+          current.id,
+        );
+        if (viaIdentity) {
+          log.info("parked model served by a non-fleet identity", {
+            model: current.id,
+            upstream: currentUpstream.id,
+            identity: viaIdentity.headers.get(RELAY_USED_HEADER) ?? "?",
+            durationMs: Date.now() - requestStartedAt,
+          });
+          return { response: viaIdentity, model: current, upstream: currentUpstream, relay: servedBy(viaIdentity, "") };
         }
       }
       log.warn("model parked after a recent rate limit", {
