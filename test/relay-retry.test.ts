@@ -400,16 +400,59 @@ test("warp egress is disabled by env and its served marker expires", async () =>
   resetWarpServed();
 });
 
-test("rotation is rate limited and never touches warp-cli while disabled", async () => {
-  const { rotateWarpIfDue, resetWarpRotateClock } = await import("../src/relay/warp.js");
+test("background rotation never runs warp-cli while disabled, and never blocks", async () => {
+  const { rotateWarpInBackground, resetWarpRotateClock, warpRotating } = await import(
+    "../src/relay/warp.js"
+  );
   resetWarpRotateClock();
-  // Disabled: must not run `warp-cli` at all (that would delete the user's WARP
-  // registration for a feature they turned off), and must report no rotation.
+  // Disabled: must not touch `warp-cli` at all (that would delete the user's WARP
+  // registration for a feature they turned off), and must not start anything.
   process.env.BANSOS_WARP_EGRESS = "0";
-  assert.equal((await rotateWarpIfDue()).rotated, false, "disabled must not rotate");
-  assert.equal((await rotateWarpIfDue()).rotated, false, "still must not rotate");
+  rotateWarpInBackground();
+  assert.equal(warpRotating(), false, "disabled must not start a rotation");
   delete process.env.BANSOS_WARP_EGRESS;
   resetWarpRotateClock();
+});
+
+// The whole point of rotating in the background: the caller must never wait for it.
+// A rotation inside the request path turned a 1.5s turn into a 9s one (measured
+// 2026-11-19) while a healthy relay was available the whole time.
+test("a spent WARP IP returns immediately instead of rotating in the request path", async () => {
+  const { resetWarpRotateClock, warpRotating } = await import("../src/relay/warp.js");
+  const { resetWarpServed } = await import("../src/relay/egress.js");
+  resetWarpRotateClock();
+  resetWarpServed();
+  process.env.BANSOS_WARP_EGRESS = "1"; // enabled, but the network below is stubbed
+  try {
+    const { calls, restore } = stubFetch((url) => {
+      // WARP always answers 429 (spent); the relay answers 200.
+      if (url.includes("ipify")) return 200;
+      return (calls as Array<{ proxy?: string }>).some((c) => c.proxy) ? 429 : 200;
+    });
+    try {
+      const t0 = Date.now();
+      const res = await relayFetch(
+        state("https://r1.example"),
+        "https://api.kilo.ai/api/gateway/chat/completions",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: '{"model":"baidu/ernie-5.5-flash-preview:free"}',
+        },
+      );
+      const ms = Date.now() - t0;
+      assert.equal(res.status, 200, "the relay must serve the caller");
+      // A rotation takes ~9s; waiting for one would blow past this by an order of
+      // magnitude. The stub never resolves a real rotation, so this also proves the
+      // caller is not awaiting it.
+      assert.ok(ms < 3000, `the caller must not wait for a rotation, took ${ms}ms`);
+    } finally {
+      restore();
+    }
+  } finally {
+    process.env.BANSOS_WARP_EGRESS = "0";
+    resetWarpRotateClock();
+  }
 });
 
 test("the candidate list interleaves families so the head covers several egress identities", () => {

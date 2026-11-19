@@ -158,19 +158,49 @@ export function egressOrder(): EgressOrder {
   return process.env.BANSOS_EGRESS_ORDER === "relay-first" ? "relay-first" : "warp-first";
 }
 let _lastRotate = 0;
+let _rotating = false;
 
-export async function rotateWarpIfDue(): Promise<{ rotated: boolean; ip?: string }> {
-  // Never touch `warp-cli` when the egress is disabled: without this guard a test
-  // or a `BANSOS_WARP_EGRESS=0` deployment still deletes and re-creates the WARP
-  // registration, which breaks the user's tunnel for a feature they turned off.
-  if (process.env.BANSOS_WARP_EGRESS === "0") return { rotated: false };
-  if (Date.now() - _lastRotate < ROTATE_COOLDOWN_MS) return { rotated: false };
+/**
+ * Rotate in the BACKGROUND, so no caller pays for it.
+ *
+ * Rotation costs ~9s (delete registration -> register -> reconnect -> verify). Doing
+ * that inside the request path means the person waiting for an answer eats all of
+ * it, and they were already going to be served by a relay on the next line. Measured
+ * 2026-11-19: a spent WARP IP turned a 1.5s turn into a 9s one, with the relay
+ * sitting right there.
+ *
+ * So the request that discovers the spent IP does NOT rotate: it falls through to
+ * the relay (fast), and this kicks off the rotation behind it. By the time the next
+ * turn arrives the fresh IP is usually ready, and if it is not, that turn also goes
+ * to a relay - still fast. Nobody ever waits for `warp-cli`.
+ *
+ * Returns immediately. Failures are silent by design: a rotation that cannot happen
+ * is not something the caller can act on, and the relay path already answered them.
+ */
+export function rotateWarpInBackground(): void {
+  if (process.env.BANSOS_WARP_EGRESS === "0") return;
+  if (_rotating) return; // one at a time; a queue would only delay the next turn
+  if (Date.now() - _lastRotate < ROTATE_COOLDOWN_MS) return;
   _lastRotate = Date.now();
-  const r = await rotateWarpIdentity();
-  return { rotated: r.ok, ip: r.ip };
+  _rotating = true;
+  void (async () => {
+    try {
+      await rotateWarpIdentity();
+    } catch {
+      /* the relay path already served the caller */
+    } finally {
+      _rotating = false;
+    }
+  })();
+}
+
+/** Is a background rotation running right now? */
+export function warpRotating(): boolean {
+  return _rotating;
 }
 
 /** Test/ops hook. */
 export function resetWarpRotateClock(): void {
   _lastRotate = 0;
+  _rotating = false;
 }

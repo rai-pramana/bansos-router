@@ -4,7 +4,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { BANSOS_DIR, RELAY_STATE_FILE, readJson, writeJsonAtomic } from "../daemon/state";
-import { WARP_PROXY_URL, egressOrder, warpAvailable, rotateWarpIfDue } from "./warp.js";
+import { WARP_PROXY_URL, egressOrder, rotateWarpInBackground, warpAvailable } from "./warp.js";
 
 // only known keyless upstream origins may be targeted via the relay; each entry must equal an upstream chatUrl origin
 // must match each upstream's base-URL origin: LLM7_BASE_URL is
@@ -200,19 +200,15 @@ async function warpAttempt(
     return null; // proxy down mid-request: keep the relay's answer
   }
 
-  // This WARP IP is spent for this row. A fresh registration is a fresh IP and a
-  // fresh bucket - that is the whole mechanism - so rotate once and retry.
-  const rotated = await rotateWarpIfDue();
-  if (!rotated.rotated) return null;
-  try {
-    const retry = await proxied();
-    if (retry.status !== 429) {
-      return serve(retry);
-    }
-    await retry.body?.cancel();
-  } catch {
-    /* keep the relay's answer */
-  }
+  // This WARP IP is spent for this row: start a fresh registration BEHIND the
+  // request and get out of the way.
+  //
+  // Rotating here would make the caller wait ~9s for a new IP, when the very next
+  // thing the walk does is serve them from a relay. Measured 2026-11-19: a spent
+  // WARP IP turned a 1.5s turn into a 9s one with a healthy relay available. The
+  // background rotation is usually finished before the next turn, so the latency is
+  // paid once, by nobody.
+  rotateWarpInBackground();
   return null;
 }
 
