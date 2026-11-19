@@ -7,6 +7,7 @@ import { BANSOS_DIR, RELAY_STATE_FILE, readJson, writeJsonAtomic } from "../daem
 import {
   WARP_PROXY_URL,
   egressOrder,
+  noteNonWarpServed,
   noteWarpServed,
   rotateWarpInBackground,
   warpAvailable,
@@ -1786,6 +1787,10 @@ export const WARP_IDENTITY_LABEL = "warp";
 
 function markRelayUsed(res: Response, url: string): Response {
   if (!url) return res;
+  // A relay served this origin: the per-IP evidence the WARP rotator needs. Without
+  // it the rotator cannot tell "this WARP IP is spent" (rotate) from "the whole pool
+  // is throttled" (rotating is pointless - measured: a fresh IP answered 429 too).
+  if (url !== WARP_IDENTITY_LABEL) noteNonWarpServed();
   try {
     const headers = new Headers(res.headers);
     headers.set(RELAY_USED_HEADER, url);

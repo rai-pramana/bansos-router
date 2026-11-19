@@ -180,6 +180,40 @@ let _strikes = 0;
 let _strikeWindowStart = 0;
 
 /**
+ * kilo stacks TWO limits, measured 2026-11-19 by watching the house IP and the WARP
+ * identity side by side for 20 rounds (3s apart):
+ *
+ *   round  8: house 429, WARP 429   <- pool-wide transient
+ *   round  9: house 200, WARP 429   <- WARP's OWN allowance
+ *   round 17: house 429, WARP 429   <- pool-wide again
+ *   round 18: house 429, WARP 429   <- pool-wide again
+ *
+ * So a WARP 429 can mean either "this IP is spent" (rotation helps) or "the whole
+ * pool is throttled" (rotation is pointless - a fresh IP was measured answering 429
+ * when the pool was closed). Distinguishing them is the difference between useful
+ * rotation and burning a registration for nothing.
+ *
+ * The distinguishing evidence is the OTHER identity: if the house IP (or a relay)
+ * still answers 200 while WARP refuses, the limit is per-IP and a new IP can escape
+ * it. If everything refuses at once, no rotation can help.
+ *
+ * `_lastOtherOkAt` is stamped whenever any other identity serves the same origin, so
+ * the rotation decision can require that evidence to be RECENT.
+ */
+let _lastOtherOkAt = 0;
+const OTHER_OK_WINDOW_MS = 30_000;
+
+/** Called when an identity other than WARP served this origin successfully. */
+export function noteNonWarpServed(): void {
+  _lastOtherOkAt = Date.now();
+}
+
+/** Was another identity healthy recently? Only then can a new IP escape the limit. */
+export function otherIdentityHealthy(): boolean {
+  return Date.now() - _lastOtherOkAt <= OTHER_OK_WINDOW_MS;
+}
+
+/**
  * Rotate in the BACKGROUND, so no caller pays for it.
  *
  * Rotation costs ~9s (delete registration -> register -> reconnect -> verify). Doing
@@ -207,6 +241,10 @@ export function rotateWarpInBackground(): void {
   _strikes += 1;
   // One spent second is not a spent IP: see ROTATE_AFTER_STRIKES.
   if (_strikes < ROTATE_AFTER_STRIKES) return;
+  // And a pool-wide throttle is not a spent IP either: if no other identity has
+  // served this origin recently, a fresh WARP IP was measured answering 429 too, so
+  // rotating would spend a registration and change nothing.
+  if (!otherIdentityHealthy()) return;
   _strikes = 0;
   if (now - _lastRotate < ROTATE_COOLDOWN_MS) return;
   _lastRotate = Date.now();
@@ -233,6 +271,7 @@ export function resetWarpRotateClock(): void {
   _rotating = false;
   _strikes = 0;
   _strikeWindowStart = 0;
+  _lastOtherOkAt = 0;
 }
 
 /** How many consecutive spend-strikes have accumulated (test/ops hook). */

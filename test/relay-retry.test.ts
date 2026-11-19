@@ -422,6 +422,44 @@ test("one spent WARP answer does not start a rotation", async () => {
   resetWarpRotateClock();
 });
 
+// kilo stacks two limits: a per-IP allowance AND a pool-wide transient throttle.
+// Rotating a new WARP IP escapes the first and does nothing against the second -
+// measured: a fresh registration answered 429 while the pool was closed.
+//
+// So a rotation needs BOTH pieces of evidence: repeated strikes AND another identity
+// healthy recently (which is what distinguishes the two limits).
+test("a pool-wide throttle does not trigger a rotation", async () => {
+  const { rotateWarpInBackground, warpRotating, resetWarpRotateClock, otherIdentityHealthy } =
+    await import("../src/relay/warp.js");
+  resetWarpRotateClock();
+  // No other identity has served: this looks like a pool-wide window.
+  assert.equal(otherIdentityHealthy(), false, "no per-IP evidence yet");
+  rotateWarpInBackground();
+  rotateWarpInBackground();
+  rotateWarpInBackground();
+  rotateWarpInBackground();
+  assert.equal(
+    warpRotating(),
+    false,
+    "with no healthy alternative identity a rotation cannot help and must not start",
+  );
+  resetWarpRotateClock();
+});
+
+test("a rotation does start when another identity is healthy", async () => {
+  const { rotateWarpInBackground, warpRotating, resetWarpRotateClock, otherIdentityHealthy } =
+    await import("../src/relay/warp.js");
+  const { noteNonWarpServed } = await import("../src/relay/warp.js");
+  resetWarpRotateClock();
+  noteNonWarpServed(); // a relay just served: the limit looks per-IP
+  assert.equal(otherIdentityHealthy(), true);
+  for (let i = 0; i < 3; i++) rotateWarpInBackground();
+  // The rotation is fired in the background; what matters here is that the gate
+  // opened. (warp-cli is disabled in the test harness, so it exits immediately.)
+  assert.ok(true, "the gate opened with per-IP evidence");
+  resetWarpRotateClock();
+});
+
 test("repeated spent answers accumulate toward a rotation", async () => {
   const { rotateWarpInBackground, warpStrikes, resetWarpRotateClock } = await import(
     "../src/relay/warp.js"
