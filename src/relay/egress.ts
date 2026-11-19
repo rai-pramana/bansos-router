@@ -113,6 +113,16 @@ const PENALTY_MS = 5 * 60_000;
 // long enough that the same request does not retry it pointlessly, short enough that
 // the next turns use it again.
 const TRANSIENT_PENALTY_MS = 15_000;
+
+/**
+ * Ceiling for a transient penalty, however long the upstream asks us to wait.
+ *
+ * A provider that says "retry in 13s" is describing a momentary throttle, and honouring
+ * it briefly is right. A provider that says "retry in 3600s" on a TRANSIENT body is not
+ * describing a throttle any more - but believing it would bench a healthy relay for an
+ * hour on the strength of one line, so the transient verdict is capped here instead.
+ */
+const TRANSIENT_PENALTY_MAX_MS = 60_000;
 const TRANSIENT_UPSTREAM_429 = /temporarily rate-limited upstream|temporarily rate limited/i;
 
 /** Did this 429 come from the pool-wide provider throttle (not a spent address)? */
@@ -153,7 +163,24 @@ const IP_BUCKET_STICKY_USES = 5;
  * 4s is above a healthy turn (~2s) and below a visibly stalled one, so it does not
  * churn on normal jitter.
  */
-const SLOW_RELAY_MS = Number(process.env.BANSOS_SLOW_RELAY_MS ?? 4_000);
+/**
+ * Read a millisecond budget from the environment, refusing to invent a broken one.
+ *
+ * `Number(process.env.X ?? 8000)` looks harmless and is not: an empty string becomes 0
+ * (so `outOfTime()` is true at t=0 and the walk never runs), and a typo like "8s"
+ * becomes NaN (so every `setTimeout(NaN)` fires in 1ms and aborts every attempt). Both
+ * turn a small config mistake into a total outage of the thing the timeout protects.
+ *
+ * An unusable value falls back to the default the code was written around.
+ */
+function envMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+const SLOW_RELAY_MS = envMs("BANSOS_SLOW_RELAY_MS", 4_000);
 
 // Concurrent requests one sticky address may carry. A MoA turn issues 3 at once;
 // letting them share the head spends it and forces two of them to walk.
@@ -215,7 +242,7 @@ const PROBE_EVIDENCE_BAR = 3;
 // network: under CPU load the same eight seconds expire before the same work is done,
 // which made the relay tests flake (measured 2026-11-19: 4 failures with four busy
 // loops running, 0 without). Tests raise it; production keeps the measured default.
-const FAILED_WALK_DEADLINE_MS = Number(process.env.BANSOS_WALK_DEADLINE_MS ?? 8_000);
+const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
 
 /**
  * How long the POST-WALK fallbacks may take, measured separately from the walk.
@@ -229,7 +256,7 @@ const FAILED_WALK_DEADLINE_MS = Number(process.env.BANSOS_WALK_DEADLINE_MS ?? 8_
  * that was actually there. The house IP answers in ~1.8s and WARP in ~2.4s, so the
  * ceiling is only reached when the upstream itself is stalling.
  */
-const FALLBACK_BUDGET_MS = Number(process.env.BANSOS_FALLBACK_BUDGET_MS ?? 20_000);
+const FALLBACK_BUDGET_MS = envMs("BANSOS_FALLBACK_BUDGET_MS", 20_000);
 
 /**
  * Try the request through the WARP egress, and rotate its identity if that IP is
@@ -510,12 +537,13 @@ async function fetchBounded(
   init: RequestInit,
   budgetMs: number,
 ): Promise<Response> {
-  if (budgetMs <= 0) {
-    // No time left at all: answer with a synthetic 429 rather than another round trip.
-    return new Response(
-      JSON.stringify({ error: { message: "egress budget exhausted", type: "rate_limit_error" } }),
-      { status: 429, headers: { "content-type": "application/json" } },
-    );
+  // A non-positive budget means the CALLER made a mistake, not that the upstream
+  // refused. Answering with a synthetic 429 here invented a rate limit for capacity
+  // that was never asked - 22 of 98 429s in one three-hour window were fabricated this
+  // way. The env parser refuses 0/NaN now, so this is a programming error: throw and
+  // let it surface instead of dressing it up as a quota verdict.
+  if (!(budgetMs > 0)) {
+    throw new RangeError(`fetchBounded: budget must be > 0, got ${budgetMs}`);
   }
   // BOTH signals, not one. `??` used to pick `init.signal` and throw the budget
   // away whenever the caller supplied one — and the daemon always does: it passes
@@ -666,7 +694,14 @@ function quotaPenaltyMs(res: Response, bodyText: string): number {
     if (Number.isFinite(secs) && secs > 0) ms = secs * 1000;
   }
   // The provider throttled momentarily: neither a quota nor a per-address problem.
-  if (TRANSIENT_UPSTREAM_429.test(bodyText) && ms === 0) return TRANSIENT_PENALTY_MS;
+  //
+  // The `ms === 0` guard was wrong: kilo's transient 429s DO carry a Retry-After
+  // (measured p50 13s), so the transient verdict only fired when the header was
+  // missing - exactly the case that does not happen. Everything else fell through to
+  // the 5-minute penalty, which is the park this was written to avoid.
+  if (TRANSIENT_UPSTREAM_429.test(bodyText)) {
+    return Math.min(ms > 0 ? ms : TRANSIENT_PENALTY_MS, TRANSIENT_PENALTY_MAX_MS);
+  }
   const quotaBody = /FreeUsageLimitError|Free usage limit reached/i.test(bodyText);
   if (!quotaBody && ms < QUOTA_PENALTY_MIN_MS) return PENALTY_MS;
   if (ms === 0) ms = QUOTA_PENALTY_MIN_MS;
@@ -1277,7 +1312,7 @@ export async function relayFetch(
     | { kind: "quota"; url: string; res: Response; text: string }
     | { kind: "retry"; url: string; res: Response; text: string }
     | { kind: "refusal"; url: string }
-    | { kind: "transport"; url: string };
+    | { kind: "transport"; url: string; timedOut?: boolean };
 
   // ONE clock for the whole failure path.
   //
@@ -1303,6 +1338,8 @@ export async function relayFetch(
 
   const attempt = async (url: string, probe = false): Promise<Attempt> => {
     let res: Response;
+    // Hoisted so the catch can distinguish OUR deadline from a network fault.
+    let budgetCtl: AbortController | null = null;
     const attemptStartedAt = Date.now();
     _inflight.set(url, (_inflight.get(url) ?? 0) + 1);
     try {
@@ -1333,11 +1370,15 @@ export async function relayFetch(
       const attemptInit = probe ? probeInit(init, spread) : init;
       // Disarmed on header arrival: the budget decides whether this candidate
       // ANSWERS, not how long its body may stream. See fetchWithWalkDeadline.
-      const budgetCtl = new AbortController();
-      const budgetTimer = setTimeout(() => budgetCtl.abort(), remainingWalkBudget());
+      //
+      // Assigned to the HOISTED variable so the catch can tell "our clock expired"
+      // from "the network failed" - that difference decides whether the address is
+      // penalised for being slow (transient) or for being broken (full penalty).
+      budgetCtl = new AbortController();
+      const budgetTimer = setTimeout(() => budgetCtl!.abort(), remainingWalkBudget());
       const attemptSignal = attemptInit.signal
-        ? AbortSignal.any([attemptInit.signal, budgetCtl.signal])
-        : budgetCtl.signal;
+        ? AbortSignal.any([attemptInit.signal, budgetCtl!.signal])
+        : budgetCtl!.signal;
       try {
         res = await relayOnce(url, u, { ...attemptInit, signal: attemptSignal }, probe ? null : packed);
       } finally {
@@ -1348,7 +1389,8 @@ export async function relayFetch(
       // reported as `transport`, which is the honest shape: no Response exists, so
       // there is nothing to hand back and the walk continues.
       _inflight.set(url, Math.max(0, (_inflight.get(url) ?? 1) - 1));
-      return { kind: "transport", url };
+      // `budgetCtl` firing is OUR clock expiring, not the relay refusing to route.
+      return { kind: "transport", url, timedOut: budgetCtl?.signal.aborted ?? false };
     }
     _inflight.set(url, Math.max(0, (_inflight.get(url) ?? 1) - 1));
     if (!RETRY_STATUS.has(res.status) && !isRelayRefusal(res.status)) {
@@ -1459,7 +1501,14 @@ export async function relayFetch(
       // A caller-side abort is not the relay's fault: penalising the address
       // would throw away a healthy relay because the client hung up.
       if (a.kind === "transport" && init.signal?.aborted) return;
-      _penalty.set(penaltyKey(a.url, u), Date.now() + PENALTY_MS);
+      // A TIMEOUT is not evidence that the address is spent.
+      //
+      // Measured 2026-11-19: the same relay answered in 1.5s and 30.8s within one
+      // minute - the spread is per-REQUEST, so one slow answer says almost nothing about
+      // the address. Benching it for the full 5 minutes removed healthy capacity from
+      // the fleet, so a timeout earns the transient penalty instead.
+      const slowOnly = a.kind === "transport" && a.timedOut;
+      _penalty.set(penaltyKey(a.url, u), Date.now() + (slowOnly ? TRANSIENT_PENALTY_MS : PENALTY_MS));
       return;
     }
     // A quota 429 (free allowance spent on that egress IP) is not a relay
@@ -1483,7 +1532,18 @@ export async function relayFetch(
       quotaScoped ? penaltyKey(a.url, u, model) : penaltyKey(a.url, u),
       Date.now() + penalty,
     );
-    last = new Response(a.text, { status: a.res.status, headers: a.res.headers });
+    // `a.text` is the DECODED body, so the original headers are no longer true of it:
+    // `content-encoding: gzip` and the old `content-length` describe bytes that were
+    // consumed and thrown away. Copying them made every quota 429 unreadable to any
+    // caller that trusts the header - verified: 83 plaintext bytes declared as 55 gzip
+    // bytes, so the client's decode fails with Z_DATA_ERROR. The caller then cannot read
+    // the retry-after reason it is being parked on.
+    //
+    // Drop the two headers that lie and let the runtime recompute the length.
+    const lastHeaders = new Headers(a.res.headers);
+    lastHeaders.delete("content-encoding");
+    lastHeaders.delete("content-length");
+    last = new Response(a.text, { status: a.res.status, headers: lastHeaders });
   };
 
   // WARP FIRST (default): it is the cheapest identity for this gateway and the only
@@ -1519,7 +1579,7 @@ export async function relayFetch(
       if (firstTimer) clearTimeout(firstTimer);
     }),
     new Promise<Attempt>((resolve) => {
-      firstTimer = setTimeout(() => resolve({ kind: "transport", url: candidates[0]! }), FAILED_WALK_DEADLINE_MS);
+      firstTimer = setTimeout(() => resolve({ kind: "transport", url: candidates[0]!, timedOut: true }), FAILED_WALK_DEADLINE_MS);
     }),
   ]);
   record(first);

@@ -1400,6 +1400,30 @@ test("a provider transient 429 parks the address for seconds, not five minutes",
   );
   assert.ok(transient >= 5_000, `but it must be parked for a moment, got ${transient}ms`);
 
+  // The case that was NOT covered, which is why the bug survived: kilo's transient
+  // 429s carry a Retry-After (measured p50 13s). The `ms === 0` guard meant the
+  // transient verdict only fired when the header was ABSENT, so every real transient
+  // fell through to the 5-minute park this test was written to prevent.
+  const transientWithHeader = penaltyForTest(
+    new Response(null, { status: 429, headers: { "retry-after": "13" } }),
+    '{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"baidu/ernie-5.5-flash-preview:free is temporarily rate-limited upstream. Please retry"}}}',
+  );
+  assert.ok(
+    transientWithHeader < 5 * 60_000,
+    `a transient 429 WITH a Retry-After must not get the 5-minute park, got ${transientWithHeader}ms`,
+  );
+
+  // ...but an absurd Retry-After on a transient body must not bench a healthy relay
+  // for an hour either.
+  const transientHuge = penaltyForTest(
+    new Response(null, { status: 429, headers: { "retry-after": "3600" } }),
+    '{"error":{"message":"temporarily rate-limited upstream"}}',
+  );
+  assert.ok(
+    transientHuge <= 60_000,
+    `a transient penalty must stay capped, got ${transientHuge}ms`,
+  );
+
   // A real quota rejection still gets the long park.
   const quota = penaltyForTest(
     new Response(null, { status: 429, headers: { "retry-after": "3600" } }),
