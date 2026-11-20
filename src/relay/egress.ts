@@ -797,6 +797,89 @@ function saveLastGood(): void {
 }
 const _penalty = new Map<string, number>();
 
+/**
+ * Proven servers per (origin, relay): the relays that have actually SUCCEEDED for this
+ * upstream, with the moment they last did.
+ *
+ * The scheduler ranking (`rankedRelays`) is built for Vercel's FOT/account budget, so it
+ * orders the fleet by an axis that says nothing about whether a relay can serve zen.
+ * Measured 2026-11-20 over the month: `hkg1-nyan11` served 1814/1814 zen requests (100%)
+ * while sitting at position 81 of 221, behind relays with no zen history at all.
+ *
+ * This map is deliberately one-sided: it only records SUCCESSES. A relay absent from it
+ * keeps its scheduler position, so nothing is ever hidden by a missing record - only
+ * promoted by a positive one. Persisted because a restart otherwise relearns the same
+ * lesson at the cost of one dead round-trip per request until it does.
+ */
+const _proven = new Map<string, Map<string, number>>();
+const PROVEN_TTL_MS = 6 * 60 * 60_000;
+// How many proven relays may jump to the head of a walk. Small on purpose: the walk visits
+// ~13 of 223 candidates, and a longer head would stop the fleet from sampling new ones.
+const PROVEN_HEAD_LIMIT = 3;
+const PROVEN_FILE = path.join(BANSOS_DIR, "relay-proven.json");
+let _provenLoaded = false;
+let _provenSavedAt = 0;
+
+function loadProven(): void {
+  if (_provenLoaded) return;
+  _provenLoaded = true;
+  try {
+    const raw = readJson<{ origins?: Record<string, Record<string, number>> }>(PROVEN_FILE);
+    const now = Date.now();
+    for (const [origin, relays] of Object.entries(raw?.origins ?? {})) {
+      const m = new Map<string, number>();
+      for (const [url, at] of Object.entries(relays ?? {})) {
+        if (typeof at === "number" && now - at <= PROVEN_TTL_MS) m.set(url, at);
+      }
+      if (m.size) _proven.set(origin, m);
+    }
+  } catch {
+    /* first boot */
+  }
+}
+
+function saveProven(): void {
+  const origins: Record<string, Record<string, number>> = {};
+  const now = Date.now();
+  for (const [origin, m] of _proven) {
+    const out: Record<string, number> = {};
+    for (const [url, at] of m) if (now - at <= PROVEN_TTL_MS) out[url] = at;
+    if (Object.keys(out).length) origins[origin] = out;
+  }
+  _provenSavedAt = Date.now();
+  try {
+    writeJsonAtomic(PROVEN_FILE, { origins }, 0);
+  } catch {
+    /* never break the request path for bookkeeping */
+  }
+}
+
+/** Record that this relay served this origin. */
+function noteProvenServed(origin: string | undefined, url: string): void {
+  if (!origin) return;
+  loadProven();
+  let m = _proven.get(origin);
+  if (!m) {
+    m = new Map();
+    _proven.set(origin, m);
+  }
+  m.set(url, Date.now());
+  // Bounded write: the request path already writes last-good at most once a minute.
+  if (Date.now() - _provenSavedAt > 60_000) saveProven();
+}
+
+/** Relays proven for this origin, freshest first. Empty when nothing is known. */
+function provenRelaysFor(origin: string | undefined, now = Date.now()): string[] {
+  if (!origin) return [];
+  loadProven();
+  const m = _proven.get(origin);
+  if (!m || m.size === 0) return [];
+  return [...m.entries()]
+    .filter(([, at]) => now - at <= PROVEN_TTL_MS)
+    .sort((a, b) => b[1] - a[1])
+    .map(([url]) => url);
+}
+
 // The penalty map is keyed by relay URL only, but the quota bucket is NOT:
 // the upstream limiter keys it on the request's x-real-ip, and the relay's
 // egress address is what the edge stamps there. Production
@@ -1036,6 +1119,13 @@ export function isPerAddressMetered(url: string | undefined): boolean {
 export function resetRelayRetryState(): void {
   _preferred = null;
   _lastGood.clear();
+  // The proven map has to be cleared with the rest: it promotes relays to the head of the
+  // walk, so a record surviving a reset leaks one test's fleet into the next one's order.
+  // (Measured: 7 tests failed on relay ORDER until this line existed.) The file is left
+  // alone for the same reason as the spent evidence - it is the live daemon's state.
+  _proven.clear();
+  _provenLoaded = false;
+  _provenSavedAt = 0;
   // Forget in memory only: the file is the "previous process" and must survive,
   // exactly like the spent evidence. Clearing the flag makes the next call
   // re-read it, which is what a restart does.
@@ -1135,8 +1225,31 @@ function relayCandidates(state: RelayState, now: number, target?: URL, model?: s
     push(lastGood.url);
   }
   push(state.url);
-  // Scheduler ranking first (coolest healthy accounts), then the raw fleet order as
-  // a fallback for relays the last tick did not rank.
+  // A relay that has PROVEN it can serve this origin goes first.
+  //
+  // The scheduler ranking above is built for Vercel's FOT/account budget, not for this
+  // upstream's health: measured 2026-11-20 over the month, `hkg1-nyan11` was 1814/1814
+  // (100%) for zen yet sat at position 81 of 221, behind relays that had never served a
+  // single zen request. Ranking by the wrong axis buries the addresses that actually work.
+  //
+  // This map only ever holds relays that SUCCEEDED for this origin, so it can promote but
+  // never hide: a relay with no history keeps its scheduler position, and a refused one is
+  // already excluded by `penalized`. Order only - the pin, penalties and telemetry are
+  // untouched.
+  // proven list is a HINT, not a bypass: it must go through push() like everything else
+  //
+  // NOT applied to a spread target, and that is the whole point of the distinction. On a
+  // per-egress-block upstream the ROTATION is what finds capacity: pinning the walk to the
+  // relay that worked last drains one block while ~200 others sit untouched - the exact
+  // anti-pattern this file already documents ("pinning one relay for 2 minutes drains one
+  // bucket and leaves 159 untouched"). Measured 2026-11-20: promoting the proven relay on a
+  // spread target stopped the fleet from ever sampling a new address, which also starved
+  // the spent-evidence that the race depends on.
+  //
+  // Where it IS useful: a keyless per-address gateway, where one relay is a complete answer
+  // and re-learning which one works costs a round-trip per request.
+  const proven = spread ? [] : provenRelaysFor(target?.origin, now).slice(0, PROVEN_HEAD_LIMIT);
+  for (const u of proven) push(u);
   const ranked = rankedRelays();
   for (const u of ranked) push(u);
   for (const r of state.relays) push(r.url);
@@ -1522,6 +1635,9 @@ export async function relayFetch(
       // This address answered: its bucket still has room, so it is not part of
       // the spent evidence for this (deployment, model).
       noteQuotaServed(u, model, a.url);
+      // ...and it PROVED it can serve this origin, so later requests may start here
+      // instead of walking into a relay with no zen history at all.
+      noteProvenServed(u.origin, a.url);
       // ...and remember it, so the next request starts where the last one
       // succeeded instead of re-probing a spent address.
       {

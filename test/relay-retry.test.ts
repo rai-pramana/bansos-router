@@ -89,6 +89,10 @@ beforeEach(() => {
   // save would otherwise decide which relay the NEXT test starts on.
   try {
     fs.rmSync(path.join(process.env.BANSOS_DIR!, "relay-last-good.json"), { force: true });
+    // relay-proven.json promotes relays to the head of the walk, so leaving a previous
+    // test's copy on disk changes the next test's ORDER (measured: 7 ordering tests
+    // failed on one extra attempt until this was removed too).
+    fs.rmSync(path.join(process.env.BANSOS_DIR!, "relay-proven.json"), { force: true });
   } catch {
     /* nothing written yet */
   }
