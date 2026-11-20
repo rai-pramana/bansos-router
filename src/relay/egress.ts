@@ -16,7 +16,7 @@ import {
 import {
   noteProxyFailed,
   noteProxyServed,
-  pickProxy,
+  pickProxies,
   proxyEgressAvailable,
 } from "./proxy-egress.js";
 
@@ -251,6 +251,16 @@ const PROBE_EVIDENCE_BAR = 3;
 const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
 
 /**
+ * How many proxy exits one pre-walk attempt may ask.
+ *
+ * One exit is not a pool: a single hung exit used to consume the whole pre-walk
+ * budget while the other five were never asked (measured 2026-11-20 18:18, an
+ * 8005ms 429 on kilo). Three is enough to survive one hung and one spent exit
+ * inside a single 8s clock without turning the attempt into a sweep.
+ */
+const PROXY_EXITS_PER_ATTEMPT = 3;
+
+/**
  * How long the POST-WALK fallbacks may take, measured separately from the walk.
  *
  * The walk deadline bounds the fleet; it says nothing about how long a different
@@ -370,25 +380,40 @@ async function proxyAttempt(
   // failure and wrongly strike the exit).
   if (!(budgetMs > 0)) return null;
   if (!(await proxyEgressAvailable())) return null;
-  const proxy = pickProxy();
-  if (!proxy) return null;
+  const exits = pickProxies(PROXY_EXITS_PER_ATTEMPT);
+  if (exits.length === 0) return null;
 
-  const proxied = (): Promise<Response> =>
-    fetchWithWalkDeadline(targetUrl, { ...init, proxy } as RequestInit & { proxy: string },
-      budgetMs);
+  // ONE clock across the exits, and each exit gets only what is LEFT of it.
+  //
+  // Asking a single exit meant a hung one ate the whole budget and the rest of the
+  // pool was never tried - measured 2026-11-20 18:18: an 8005ms 429 on kilo while
+  // the pool had room. Asking each exit with the FULL budget would be the opposite
+  // mistake (the sum-of-budgets bug this file keeps re-learning): N exits would
+  // then cost N x budget.
+  const deadline = Date.now() + budgetMs;
+  const remaining = (): number => Math.max(0, deadline - Date.now());
 
-  try {
-    const res = await proxied();
-    if (res.status !== 429 && res.status !== 402) {
-      noteProxyServed(proxy);
-      return markRelayUsed(res, PROXY_IDENTITY_LABEL);
+  for (const proxy of exits) {
+    const left = remaining();
+    if (left <= 0) break;
+    // A refusal on ONE exit says nothing about the next one: they are different
+    // addresses with their own rows, which is the whole reason the pool exists.
+    const proxied = (): Promise<Response> =>
+      fetchWithWalkDeadline(targetUrl, { ...init, proxy } as RequestInit & { proxy: string }, left);
+
+    try {
+      const res = await proxied();
+      if (res.status !== 429 && res.status !== 402) {
+        noteProxyServed(proxy);
+        return markRelayUsed(res, PROXY_IDENTITY_LABEL);
+      }
+      // This exit is spent, not broken: penalise briefly and move to the NEXT exit
+      // rather than giving up on the pool.
+      await res.body?.cancel();
+      noteProxyFailed(proxy, "refusal");
+    } catch {
+      noteProxyFailed(proxy, "transport");
     }
-    // This exit is spent, not broken: penalise briefly and let the caller's walk
-    // (or the next request) pick a different exit.
-    await res.body?.cancel();
-    noteProxyFailed(proxy, "refusal");
-  } catch {
-    noteProxyFailed(proxy, "transport");
   }
   return null;
 }

@@ -137,6 +137,28 @@ export function pickProxy(): string | null {
   return best;
 }
 
+/**
+ * The exits to try, in the order `pickProxy` would choose them.
+ *
+ * One exit is not a pool. `proxyAttempt` used to ask `pickProxy` for a single exit
+ * and stop there, so a single hung exit consumed the whole pre-walk budget and the
+ * other five were never asked - measured 2026-11-20 18:18 on kilo: an 8005ms 429
+ * where one exit had hung and the pool had room. The docstring promised "a refusal
+ * moves to a DIFFERENT exit"; this is what makes that true.
+ *
+ * Ordering is the same least-recently-served rule, so the spread that turns N exits
+ * into N buckets is preserved.
+ */
+export function pickProxies(limit = 3): string[] {
+  const live = liveProxies();
+  if (!live.length) return [];
+  return live
+    .map((url) => ({ url, at: healthOf(url).lastOkAt }))
+    .sort((a, b) => a.at - b.at)
+    .slice(0, Math.max(1, limit))
+    .map((e) => e.url);
+}
+
 /** Test/ops hooks. */
 export function resetProxyEgress(): void {
   _health.clear();
