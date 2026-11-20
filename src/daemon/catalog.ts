@@ -514,11 +514,26 @@ export class RuntimeCatalog {
   }
 
   private replaceBySource(source: UpstreamSource, models: ModelDef[]): void {
+    // A model that SURVIVES the refresh keeps its park; only one that the upstream
+    // stopped listing loses it.
+    //
+    // The delete used to run for every id of the source, which quietly turned every
+    // catalog refresh (every 30 min, and again ~2s after boot) into a park reset:
+    // measured 2026-11-20, a quota park of 8h reported `cooldownRemaining` 28800000
+    // before a refresh and 0 after, while `isQuotaParked` still said true - so
+    // `isCoolingDown` answered false and the daemon paid a full walk on the next
+    // request. On the zen pool that is a 8.3s dead walk per model, per request, for
+    // the rest of the day. `quotaParked` kept the row marked, so nothing re-parked it.
+    const live = new Set(models.map((m) => m.id));
     for (const [id, m] of this.byId) {
-      if (m.source === source) {
+      if (m.source === source && !live.has(id)) {
         this.byId.delete(id);
         // a model that is gone must not keep a cooldown for the day it comes back
         this.coolUntil.delete(id);
+        // ...and not the quota flag or its reason either, or a RE-ADDED id would
+        // come back already flagged as quota-parked with no deadline behind it.
+        this.quotaParked.delete(id);
+        this.parkReason.delete(id);
       }
     }
     for (const m of models) this.byId.set(m.id, m);
