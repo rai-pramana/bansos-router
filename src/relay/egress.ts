@@ -258,21 +258,27 @@ const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
  * other five were never asked (measured 2026-11-20 18:18, an 8005ms 429 on kilo). Two
  * was right for a six-exit paid pool where each needs ~6s to cover its p90.
  *
- * With the free tier appended the same clock also has to reach those exits, so the
- * count is raised to 4. The fair-share loop still divides ONE clock - the per-exit floor
- * guarantees no exit gets an impossible slice, and the tail budget caps the total.
+ * With the free tier in FRONT of the paid pool the same clock also has to reach those
+ * exits, so the count is raised to 4. The fair-share loop still divides ONE clock - the
+ * per-exit floor guarantees no exit gets an impossible slice, and the tail budget caps
+ * the total.
+ *
+ * Read this together with the budget: 4 is the WANT, and `min(wanted, budget/6s)` is the
+ * GOT. On a 20s tail minus the house reserve that is 2 - enough to ask two free exits, not
+ * enough to reach the paid pool behind them. That is the intended shape (paid is the last
+ * resort, not the workhorse); see test/free-proxy-tier.test.ts for the ladder pinned.
  */
 const PROXY_EXITS_PER_ATTEMPT = 4;
 
 /**
  * The ONE budget for the whole post-walk tail.
  *
- * The house-IP direct fetch and the residential pool run in sequence, and two budgets
- * in sequence are one budget of their sum - the lesson this file has learned four times.
- * Left separate they would let a doomed request pay 20s + 12s AFTER an 8s walk.
+ * The pool and the house-IP direct fetch run in sequence, and two budgets in sequence
+ * are one budget of their sum - the lesson this file has learned four times. Left
+ * separate they would let a doomed request pay 20s + 12s AFTER an 8s walk.
  *
- * 20s funds the house IP (~1.8s, so 20s is generous but that budget was already the
- * documented one) plus two 6s pool exits with room to spare.
+ * 20s funds the pool first (~6s per exit, up to two on this clock) and still leaves the
+ * house reserve; the house itself answers in ~1.8s when asked.
  */
 const TAIL_BUDGET_MS = envMs("BANSOS_TAIL_BUDGET_MS", 20_000);
 
