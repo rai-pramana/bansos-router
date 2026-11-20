@@ -2020,6 +2020,10 @@ async function tryZenStage(
   if (res.status >= 400) {
     const text = await res.text().catch(() => "");
     const stageRetryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    // A 400/404 is the stage saying "not this id" - a property of its routing
+    // table, not a quota. Remember it so the next request does not buy the same
+    // answer again. A 429/402 is a bucket and must keep being re-checked.
+    if (res.status === 400 || res.status === 404) stage.noteRefused(model.id);
     log.warn("zen stage rejected", {
       model: model.id,
       upstream: stage.upstream.id,
@@ -2093,6 +2097,18 @@ async function tryZenStageFor(
   if (!stage.serves(model.id)) {
     await stage.ready();
     if (!stage.serves(model.id)) return { answer: null, verdict: null };
+  }
+  // The stage lists ids it then refuses at the model level. Ask once, remember,
+  // and stop paying for the answer on every request: measured 2026-11-20,
+  // `deepseek-v4.1-flash-free` cost 1.2-5.7s of stage round trip per request
+  // before the same refusal, on a row whose production bucket was already parked.
+  if (stage.refused(model.id)) {
+    log.warn("zen stage refused this model earlier, skipping", {
+      model: model.id,
+      upstream: stage.upstream.id,
+      durationMs: Date.now() - requestStartedAt,
+    });
+    return { answer: null, verdict: null };
   }
   // The stage has its OWN daily rows, and the relay layer counts distinct
   // quota-429 addresses per (deployment, model row) — production's closed

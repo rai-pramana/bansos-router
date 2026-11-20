@@ -74,6 +74,16 @@ export interface ZenStageHandle {
   ids(): string[];
   // the catalog entry for a stage-served id
   describe(id: string): ModelDef | undefined;
+  // Has the stage already REFUSED this id at the model level?
+  //
+  // "It is in the catalog" is not "it can answer": the stage lists ids it then
+  // rejects with a 400 whose body reads "The supported API..." - measured
+  // 2026-11-20, `deepseek-v4.1-flash-free` is listed by /zen/v1/models and then
+  // rejected on every chat call. Without this memo the daemon paid 1.2-5.7s per
+  // request to re-learn the same refusal, on every request, forever.
+  refused(id: string): boolean;
+  // Record a model-level refusal (a 400/404 for this id, not a 429).
+  noteRefused(id: string): void;
 }
 
 // The ids this daemon already has a registry entry for. A stage id outside
@@ -128,6 +138,22 @@ export function createZenStage(cfg: ZenStageConfig): ZenStageHandle {
     return inflight;
   }
 
+  // Ids the stage itself refused at the model level, with the instant the memo
+  // expires. Kept in memory only: a stage deploy can add support for an id, and
+  // a memo that survived restarts would hide it until the file aged out.
+  //
+  // 6h, not the daily refill: the refusal is about the stage's own routing table,
+  // not about a quota, so it changes when the stage is deployed - not at midnight.
+  const REFUSAL_TTL_MS = 6 * 60 * 60_000;
+  const refusedAt = new Map<string, number>();
+  const isRefused = (id: string): boolean => {
+    const at = refusedAt.get(id);
+    if (at === undefined) return false;
+    if (Date.now() - at < REFUSAL_TTL_MS) return true;
+    refusedAt.delete(id);
+    return false;
+  };
+
   const upstream: Upstream = {
     id: "zen-stage",
     kind: "remote-keyless",
@@ -176,5 +202,9 @@ export function createZenStage(cfg: ZenStageConfig): ZenStageHandle {
     serves: (id) => served.has(id),
     ids: () => [...served].filter((id) => KNOWN.has(id)),
     describe: (id) => KNOWN.get(id),
+    refused: isRefused,
+    noteRefused: (id) => {
+      refusedAt.set(id, Date.now());
+    },
   };
 }
