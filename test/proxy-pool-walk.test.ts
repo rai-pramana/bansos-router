@@ -1,12 +1,18 @@
-
 /**
  * One exit is not a pool.
  *
  * `proxyAttempt` asked `pickProxy` for a single exit and stopped there, so a hung
- * exit consumed the whole pre-walk budget while the other five were never asked -
- * measured 2026-11-20 18:18 on kilo: an 8005ms 429 while the pool had room. The
- * docstring already promised "a refusal moves to a DIFFERENT exit"; these tests pin
- * the behaviour to the promise.
+ * exit consumed the whole budget while the other five were never asked - measured
+ * 2026-11-20 18:18 on kilo: an 8005ms 429 while the pool had room. The docstring
+ * already promised "a refusal moves to a DIFFERENT exit"; these tests pin the
+ * behaviour to the promise.
+ *
+ * The second lesson is WHERE the pool belongs. It used to sit in the pre-walk identity
+ * phase, in front of the fleet. Measured on the same 16-request burst 2026-11-20: with
+ * the pool pre-walk 13/16 (81%) and a 9.06s tail, with the pool off 16/16 (100%) at p50
+ * 1.94s. A residential exit costs p50 4.08s / p90 5.13s while a relay answers in ~1.9s,
+ * so a slow identity in front of a fast walk is a regression. The pool now lives at the
+ * TAIL, after the fleet and the house IP, on its own budget.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -25,13 +31,13 @@ test("proxyAttempt walks more than one exit", () => {
 
 test("the exits share ONE clock, floored at what a healthy exit needs", () => {
   // N exits with the full budget each would be N x budget - the sum-of-budgets bug
-  // this file keeps re-learning. A plain division is wrong too: 4s/3 = 1.33s while
-  // every healthy exit needs ~2.3s (measured across all six), which would time out
-  // the whole pool.
+  // this file keeps re-learning. A plain division is wrong too: 4s/3 = 1.33s while a
+  // healthy residential exit needs p50 4.08s / p90 5.13s, which would time out the
+  // whole pool.
   assert.match(egress, /const deadline = Date\.now\(\) \+ budgetMs;/,
     "the attempt needs its own deadline");
-  assert.match(egress, /const PROXY_MIN_EXIT_MS = 3_000;/,
-    "a floor must exist so the division cannot starve a healthy exit");
+  assert.match(egress, /const PROXY_MIN_EXIT_MS = 6_000;/,
+    "the floor must cover the measured p90 (5.13s), not just the best case");
   assert.match(egress, /const share = Math\.max\(PROXY_MIN_EXIT_MS, Math\.floor\(left \/ exitsLeft\)\);/,
     "each exit must get the larger of its fair share and the floor");
   assert.match(egress, /const slice = Math\.min\(left, share\);/,
@@ -45,13 +51,33 @@ test("the exits share ONE clock, floored at what a healthy exit needs", () => {
 test("the identity phase cannot starve the walk", () => {
   // A phase that draws on the whole deadline leaves the walk zero time: measured
   // 2026-11-20 18:30, an 8851ms failure where no relay was ever asked.
-  assert.match(egress, /const IDENTITY_PHASE_MS = Math\.floor\(\(FAILED_WALK_DEADLINE_MS \* 2\) \/ 3\);/,
+  assert.match(egress, /const IDENTITY_PHASE_MS = Math\.floor\(FAILED_WALK_DEADLINE_MS \/ 2\);/,
     "the identity phase must be capped below the walk budget");
   assert.match(egress, /const identityDeadline = Math\.min\(failDeadline, Date\.now\(\) \+ IDENTITY_PHASE_MS\);/,
     "the phase must never outlive the walk clock");
-  // The phase must still be able to fund one healthy exit, or the pool is dead weight.
-  assert.match(egress, /const PROXY_MIN_EXIT_MS = 3_000;/,
-    "one exit's measured cost must be representable");
+});
+
+test("the pool is a TAIL fallback, not a pre-walk identity", () => {
+  // The regression this pins: the pool sat in the pre-walk phase and stole two thirds
+  // of the walk clock for a 4s identity, making the lane worse than no pool at all.
+  const phase = egress.slice(
+    egress.indexOf("const identityDeadline"),
+    egress.indexOf("// The FIRST candidate goes alone"),
+  );
+  assert.ok(!/proxyAttempt/.test(phase),
+    "the pre-walk phase must not call the pool - it is the slow identity that caused the regression");
+  assert.match(phase, /warpAttempt/,
+    "WARP is the only pre-walk identity: cheap (~2.4s) and no Vercel FOT");
+
+  // And it must be reachable at the tail, on its own budget, so a spent walk still
+  // leaves the pool a chance to answer.
+  const tail = egress.slice(egress.indexOf("LAST resort on a per-IP gateway"));
+  assert.match(tail, /proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/,
+    "the tail must give the pool its OWN budget, not the walk remainder");
+  assert.match(egress, /const PROXY_TAIL_BUDGET_MS = 12_000;/,
+    "the tail budget must fund an exit's p90 plus a retry");
+  assert.ok(!/proxyAttempt\(targetUrl, init, u, model, identityBudget\(\)\)/.test(egress),
+    "the pool must never draw on the identity clock again");
 });
 
 test("a refusal penalises the exit and continues", () => {

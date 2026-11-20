@@ -1,14 +1,15 @@
-
 /**
- * The pre-walk identities share ONE clock.
+ * The pre-walk identity phase holds WARP alone, on ONE clock.
  *
- * WARP and the proxy pool each carried their own 8s budget and run back to back, so a
- * doomed request paid both before the walk started. Measured 2026-11-20 right after the
- * pool went in: kilo failures of 14519, 15000, 15119, 16906ms on a row whose refusals
- * used to cost ~0.4s.
+ * History: WARP and the proxy pool each carried their own 8s budget and ran back to
+ * back, so a doomed request paid both before the walk started. Measured 2026-11-20 right
+ * after the pool went in: kilo failures of 14519, 15000, 15119, 16906ms on a row whose
+ * refusals used to cost ~0.4s. The fix was to share one clock - and then measurement
+ * showed the pool should not be in this phase at all: a residential exit costs p50 4.08s
+ * while a relay answers in ~1.9s, so funding it here stole the budget from the faster
+ * path (13/16 with the pool pre-walk vs 16/16 without it).
  *
- * This pins the arithmetic at the unit level: given a clock that starts now, the two
- * stages together may not consume more than one budget.
+ * These tests pin the current shape: one clock, WARP only, pool at the tail.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -17,23 +18,29 @@ import path from "node:path";
 
 const src = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay", "egress.ts"), "utf8");
 
-test("WARP and the proxy pool draw from a single pre-walk deadline", () => {
+test("the pre-walk clock is capped so the walk keeps a share", () => {
   assert.match(src, /const identityDeadline = Math\.min\(failDeadline, Date\.now\(\) \+ IDENTITY_PHASE_MS\);/,
     "the pre-walk clock must exist, capped so the walk keeps a share");
-  // both call sites must be handed the shared remainder, not the constant
+  assert.match(src, /const IDENTITY_PHASE_MS = Math\.floor\(FAILED_WALK_DEADLINE_MS \/ 2\);/,
+    "the phase is half the budget because it now holds WARP alone (~2.4s)");
+  // WARP is handed the shared remainder, not the constant.
   const warpCall = src.match(/warpAttempt\(targetUrl, init, u, model, ([^)]*)\)/g) || [];
-  const proxyCall = src.match(/proxyAttempt\(targetUrl, init, u, model, ([^)]*)\)/g) || [];
   assert.ok(warpCall.some((c) => c.includes("identityBudget()")),
     `a pre-walk WARP attempt must use the shared budget, saw ${JSON.stringify(warpCall)}`);
-  assert.ok(proxyCall.some((c) => c.includes("identityBudget()")),
-    `the proxy attempt must use the shared budget, saw ${JSON.stringify(proxyCall)}`);
 });
 
-test("a spent pre-walk clock asks nobody", () => {
-  assert.match(src, /if \(IP_BUCKET_TARGETS\.has\(u\.origin\) && identityBudget\(\) > 0\)/,
-    "the proxy must be skipped once the shared clock is spent");
+test("the pool is NOT a pre-walk identity", () => {
+  const phase = src.slice(src.indexOf("const identityDeadline"), src.indexOf("// The FIRST candidate goes alone"));
+  assert.ok(!/proxyAttempt/.test(phase),
+    "the pool must not run in front of the walk - measured 13/16 with it there vs 16/16 without");
+  assert.ok(/warpAttempt/.test(phase), "WARP is the phase's only identity");
+});
+
+test("the tail pool refuses an expired budget instead of striking the exit", () => {
   assert.match(src, /if \(!\(budgetMs > 0\)\) return null;/,
-    "proxyAttempt must refuse an expired budget instead of striking the exit");
+    "proxyAttempt must refuse an expired budget instead of fetching and striking the exit");
+  assert.match(src, /proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/,
+    "the tail must hand the pool its OWN budget, not the walk remainder");
 });
 
 /**

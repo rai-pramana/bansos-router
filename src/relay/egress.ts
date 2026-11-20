@@ -251,42 +251,49 @@ const PROBE_EVIDENCE_BAR = 3;
 const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
 
 /**
- * How many proxy exits one pre-walk attempt may ask.
+ * How many proxy exits one tail attempt may ask.
  *
- * One exit is not a pool: a single hung exit used to consume the whole pre-walk
- * budget while the other five were never asked (measured 2026-11-20 18:18, an
- * 8005ms 429 on kilo). Three is enough to survive one hung and one spent exit
- * inside a single 8s clock without turning the attempt into a sweep.
+ * One exit is not a pool: a single hung exit used to consume the whole budget while the
+ * other five were never asked (measured 2026-11-20 18:18, an 8005ms 429 on kilo). Two is
+ * the honest number at the tail: each exit needs ~6s to cover its p90, and the request
+ * ceiling must still leave room for the answer.
  */
-const PROXY_EXITS_PER_ATTEMPT = 3;
+const PROXY_EXITS_PER_ATTEMPT = 2;
+
+/**
+ * The tail budget for the residential pool.
+ *
+ * Separate from FALLBACK_BUDGET_MS because the pool's exits are slow: p50 4.08s, p90
+ * 5.13s for a real kilo turn (measured 2026-11-20 across all six exits). One exit plus
+ * one retry has to fit, and the request ceiling still bounds the whole thing.
+ */
+const PROXY_TAIL_BUDGET_MS = 12_000;
 
 /**
  * The least time an exit may be given, whatever the division says.
  *
- * A residential exit answers a real kilo turn in ~2.3s (measured 2026-11-20 across all
- * six configured exits: 2.10, 2.28, 2.31, 2.32, 2.38, 2.53s). Dividing a 4s identity
- * phase by three exits yields 1.33s each, which would time out EVERY healthy exit and
- * turn the pool into dead weight - a regression this constant exists to prevent.
- *
- * 3s covers the measured spread with headroom. An exit that has not answered in 3s is
- * hung, not slow, and the next one deserves the remainder.
+ * A residential exit answers a real kilo turn in p50 4.08s / p90 5.13s (measured
+ * 2026-11-20 across all six configured exits, 14 successful calls). An earlier floor of
+ * 3s was still too low and would have timed out the entire pool - the slice must cover
+ * the measured p90 with headroom, or the pool becomes dead weight that also gets
+ * penalised for being slow.
  */
-const PROXY_MIN_EXIT_MS = 3_000;
+const PROXY_MIN_EXIT_MS = 6_000;
 
 /**
  * The share of the failure budget the pre-walk identity phase may spend.
  *
- * The phase (WARP then the proxy pool) exists to find a DIFFERENT identity; it is not
- * the fleet walk and must not consume the walk's clock. Measured 2026-11-20 18:30: with
- * the phase drawing on the full 8s deadline, a hung proxy exit left the walk zero time
- * and the request failed at 8851ms without a single relay being asked.
+ * The phase exists to find a DIFFERENT identity; it is not the fleet walk and must not
+ * consume the walk's clock. Measured 2026-11-20 18:30: with the phase drawing on the
+ * full 8s deadline, a hung proxy exit left the walk zero time and the request failed at
+ * 8851ms without a single relay being asked.
  *
- * Two thirds, not half: WARP alone costs ~2.4s when it answers, and one residential exit
- * needs ~2.3s (measured across all six), so half the budget could not fund both. The
- * walk keeps the remaining third, which is enough to reach a fresh relay when the pool
- * is what failed - and the pool answering at all is the common case on these gateways.
+ * Half the budget, because the phase now holds WARP ALONE. The proxy pool used to live
+ * here too and needed two thirds of the clock to fund its 4s exits - that is exactly why
+ * it made the lane worse and moved to the tail. WARP answers in ~2.4s, so 4s covers it
+ * with headroom and the walk keeps the other half.
  */
-const IDENTITY_PHASE_MS = Math.floor((FAILED_WALK_DEADLINE_MS * 2) / 3);
+const IDENTITY_PHASE_MS = Math.floor(FAILED_WALK_DEADLINE_MS / 2);
 
 /**
  * How long the POST-WALK fallbacks may take, measured separately from the walk.
@@ -420,10 +427,11 @@ async function proxyAttempt(
   // sum-of-budgets bug this file keeps re-learning): N exits would then cost N x budget.
   //
   // A plain division is not enough either, and the live measurement proved it: 4s of
-  // identity budget split three ways is 1.33s per exit, while every healthy residential
-  // exit answers a real kilo turn in ~2.3s (2.10-2.53s across all six). That division
-  // would have timed out the ENTIRE pool and left the lane slower than no pool at all.
-  // So the share is floored at PROXY_MIN_EXIT_MS, and capped by what is genuinely left.
+  // identity budget split three ways is 1.33s per exit, while a healthy residential exit
+  // answers a real kilo turn in p50 4.08s / p90 5.13s. That division timed out the ENTIRE
+  // pool and left the lane slower than no pool at all - which is why the pool no longer
+  // lives in the pre-walk phase. So the share is floored at PROXY_MIN_EXIT_MS (6s, the
+  // measured p90 with headroom) and capped by what is genuinely left.
   const deadline = Date.now() + budgetMs;
   const remaining = (): number => Math.max(0, deadline - Date.now());
 
@@ -1876,10 +1884,17 @@ export async function relayFetch(
   // 18:30, an 8851ms failure where the pool ate the whole budget and the fleet was
   // never walked.
   //
-  // Capped at IDENTITY_PHASE_MS rather than the whole deadline, so the walk ALWAYS
-  // keeps a real share of the clock. WARP goes first (cheapest, spends no Vercel
-  // FOT) and the pool gets what is left; `proxyAttempt` divides that by the exits
-  // remaining, so a hung exit costs a fraction rather than the lot.
+  // WARP goes first: it is cheap (~2.4s when it answers) and spends no Vercel FOT.
+  //
+  // The PROXY POOL is deliberately NOT here. It was, and the measurement said no:
+  // a residential exit answers a real kilo turn in p50 4.08s / p90 5.13s (14 successful
+  // calls across all six exits, measured 2026-11-20), so funding it from the walk clock
+  // stole two thirds of the budget from the fleet. Measured on the same 16-request
+  // burst: pool pre-walk 13/16 (81%) with a 9.06s tail, pool off 16/16 (100%) at p50
+  // 1.94s. A slow identity in front of a fast walk is a regression, not capacity.
+  //
+  // So the pool moved to the TAIL (after the fleet and the house IP), where it has its
+  // own FALLBACK_BUDGET_MS and cannot starve anything.
   const identityDeadline = Math.min(failDeadline, Date.now() + IDENTITY_PHASE_MS);
   const identityBudget = (): number => Math.max(0, identityDeadline - Date.now());
 
@@ -1888,20 +1903,6 @@ export async function relayFetch(
     warpTried = true;
     const viaWarp = await warpAttempt(targetUrl, init, u, model, identityBudget());
     if (viaWarp) return viaWarp;
-  }
-
-  // A configured proxy pool is a THIRD identity, independent of the WARP order.
-  //
-  // This block used to sit inside the `warp-first` branch above, which meant that
-  // disabling WARP (`BANSOS_WARP_EGRESS=0`) silently disabled the proxy pool too -
-  // measured 2026-11-20: with WARP off and 6 healthy exits configured, the daemon
-  // served 1 of 12 requests while each exit answered 200 to a direct probe.
-  //
-  // Kept separate and gated only on the origin, because the pool is the fallback for
-  // exactly the case where WARP is unavailable or spent.
-  if (IP_BUCKET_TARGETS.has(u.origin) && identityBudget() > 0) {
-    const viaProxy = await proxyAttempt(targetUrl, init, u, model, identityBudget());
-    if (viaProxy) return viaProxy;
   }
 
   // The FIRST candidate goes alone: on a healthy fleet it is the one that
@@ -2336,6 +2337,21 @@ export async function relayFetch(
       await direct.body?.cancel();
     } catch {
       /* transport failure on the direct path: keep the relay's answer */
+    }
+
+    // LAST resort on a per-IP gateway: the residential pool.
+    //
+    // It sits here, not before the walk, because a residential exit costs p50 4.08s
+    // while the fleet answers in p50 1.9s. In front of the walk it stole two thirds of
+    // the budget and made the lane WORSE (measured 2026-11-20: 13/16 with the pool
+    // pre-walk vs 16/16 without it). Here it can only add capacity to a request that
+    // has already failed everywhere else, which is exactly what a pool is for.
+    //
+    // Its own budget, for the same reason the house-IP fallback has one: spending the
+    // walk's remainder would give it zero after a spent walk.
+    if (IP_BUCKET_TARGETS.has(u.origin) && !pastCeiling()) {
+      const viaProxy = await proxyAttempt(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS);
+      if (viaProxy) return viaProxy;
     }
   }
   // The post-walk fallback only when the order is relay-first. With warp-first the
