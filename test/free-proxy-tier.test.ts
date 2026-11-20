@@ -41,9 +41,9 @@ test("no file and no paid pool => still disabled", () => {
   assert.equal(pickProxy(), null);
 });
 
-test("paid exits come FIRST in the merged list", () => {
+test("free exits come FIRST in the merged list, paid pool LAST", () => {
   fresh({ paid: `${A} ${B}` }, ["103.237.102.191:11111", "216.125.18.67:3128"]);
-  assert.deepEqual(allProxies(), [A, B, F1, F2], "paid must precede free, in env order");
+  assert.deepEqual(allProxies(), [F1, F2, A, B], "free must precede paid, paid is the last resort");
   assert.equal(freeProxyCount(), 2);
   assert.equal(isFreeProxy(F1), true);
   assert.equal(isFreeProxy(A), false);
@@ -54,19 +54,20 @@ test("the free file tolerates comments and junk but keeps valid host:port", () =
   assert.equal(freeProxyCount(), 2, "comments and junk must be dropped, not become exits");
 });
 
-test("pickProxies never lets a fresh free exit jump the paid pool", () => {
+test("pickProxies asks free exits first, and the paid pool only after them", () => {
   fresh({ paid: `${A} ${B}` }, ["103.237.102.191:11111", "216.125.18.67:3128"]);
-  // A never-served free exit sorts as lastOkAt 0; a naive sort would put it first.
   const order = pickProxies(4);
-  assert.deepEqual(order.slice(0, 2), [A, B], "paid exits must be asked first");
-  assert.equal(pickProxy(), A, "the single-exit picker must agree with the ordering");
+  assert.deepEqual(order, [F1, F2, A, B],
+    "free exits must be asked before the paid pool, which is the last resort");
+  assert.equal(pickProxy(), F1, "the single-exit picker must agree with the ordering");
 });
 
-test("free tier rises once the paid pool is spent, and it is still bounded", () => {
+test("when the free tier is spent the paid pool takes over", () => {
   fresh({ paid: `${A} ${B}` }, ["103.237.102.191:11111", "216.125.18.67:3128"]);
-  noteProxyFailed(A, "refusal"); noteProxyFailed(B, "refusal");
+  noteProxyFailed(F1, "refusal");
+  noteProxyFailed(F2, "refusal");
   const order = pickProxies(4);
-  assert.deepEqual(order, [F1, F2], "with both paid exits resting, the free tier is next");
+  assert.deepEqual(order, [A, B], "with the free tier resting, the paid pool is next");
 });
 
 test("a free refusal rests 12s, not the paid 60s", () => {

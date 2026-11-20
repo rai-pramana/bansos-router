@@ -41,8 +41,10 @@
  per-address BURST budget, never the 10/10 at p50 5.5s the paid pool delivers. A pool
  of them raises the ceiling only if the caller retries on 429 and spaces attempts.
 
- The pool therefore stays opt-in via BANSOS_PROXY_EGRESS and no harvest output is wired
- into the daemon - the reason is burst depth, not reachability.
+ The pool is now wired as the LAST resort before the house IP: free exits first (they
+ cost nothing and are refreshed hourly), the paid pool behind them (metered, 10/10 at
+ p50 5.5s), and this machine's own address last. The reason the paid pool sits there is
+ cost, not reliability - it is the backstop the meter pays for.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -109,18 +111,26 @@ function freeProxies(): string[] {
 }
 
 /**
- * The whole pool, paid first.
+ * The whole pool: FREE tier first, paid exits LAST.
  *
- * ONE list, not two stages. Two pools tried in sequence would be two budgets in
- * sequence - the sum-of-budgets bug this codebase has fixed four times. Ordered so the
- * paid exits (stable, 10/10 measured) get asked before the free ones (shallow burst,
- * ~5 serves then a ~10s recovery), and the fair-share loop in `proxyAttempt` then
- * divides ONE clock across whatever is available.
+ * The paid pool is the last resort before this machine's own address. That is a policy
+ * choice with a measured cost, so it is worth stating plainly:
+ *
+ *   - Reversed, the paid pool (measured 10/10 ok, p50 5.5s) absorbs traffic first and the
+ *     free tier is decorative.
+ *   - As ordered here, a free exit that answers costs nothing, and the paid exits are only
+ *     spent once the free tier has nothing to give - so the paid pool's real job becomes
+ *     the backstop it is metered for, not the workhorse.
+ *
+ * The trade is latency and reliability on the free tier (75% when spaced, p50 ~5.6s) in
+ * exchange for not paying for requests a free exit would have carried. Every exit still
+ * shares ONE clock, so this changes WHO is asked, never how long the request may take.
  */
 export function allProxies(): string[] {
-  const paid = configuredProxies();
-  const out = [...paid];
-  for (const f of freeProxies()) if (!out.includes(f)) out.push(f);
+  const free = freeProxies();
+  const out: string[] = [];
+  for (const f of free) if (!out.includes(f)) out.push(f);
+  for (const p of configuredProxies()) if (!out.includes(p)) out.push(p);
   return out;
 }
 
@@ -242,19 +252,20 @@ export function pickProxy(): string | null {
  * where one exit had hung and the pool had room. The docstring promised "a refusal
  * moves to a DIFFERENT exit"; this is what makes that true.
  *
- * Ordering is PAID-FIRST, then least-recently-served within each tier. Sorting purely
- * by lastOkAt put the free exits ahead of the paid ones, because a freshly harvested
- * free proxy has never served and therefore sorts as 0 - the shallow tier would have
- * taken the slots of the 10/10 tier. Paid-first is also self-balancing: exits that
- * refused are filtered out by `liveProxies`, so the free tier rises exactly when the
- * paid pool is spent, which is the only time it adds anything.
+ * Ordering is FREE-FIRST, then least-recently-served within each tier.
+ *
+ * The paid pool is the backstop before the house IP, so a free exit that can answer must
+ * be asked before a metered one. Least-recently-served inside a tier is what spreads load
+ * across exits and turns N exits into N buckets; it must never reorder ACROSS tiers, or a
+ * never-served free exit (lastOkAt 0) would outrank a paid exit that just worked - true
+ * here by luck, false the moment the tiers are reversed.
  */
 export function pickProxies(limit = 3): string[] {
   const live = liveProxies();
   if (!live.length) return [];
   return live
     .map((url) => ({ url, at: healthOf(url).lastOkAt, free: isFreeProxy(url) }))
-    .sort((a, b) => (a.free === b.free ? a.at - b.at : a.free ? 1 : -1))
+    .sort((a, b) => (a.free === b.free ? a.at - b.at : a.free ? -1 : 1))
     .slice(0, Math.max(1, limit))
     .map((e) => e.url);
 }

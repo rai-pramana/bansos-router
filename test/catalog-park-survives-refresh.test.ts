@@ -20,7 +20,14 @@ test("a catalog refresh must NOT clear the park of a model it still lists", () =
   const cat = seeded();
   cat.markQuotaExhausted("beam-free", 8 * HOUR);
   const before = cat.cooldownRemaining("beam-free");
-  assert.ok(before > 7 * HOUR, `precondition: parked, got ${before}ms`);
+  // The park is CLAMPED to the next UTC midnight (a Retry-After header drifts past the
+  // real refill, measured 2026-11-20: 20.94h claimed for a reset 20.53h away). So a test
+  // that asserted "> 7h" from a requested 8h was really asserting the wall clock: it
+  // failed for the last ~7 hours of every UTC day, when the clamp is shorter than the
+  // request. Assert what the contract actually promises - a park that exists and is
+  // bounded by the refill - not a fixed number of hours.
+  assert.ok(before > 0, `precondition: parked, got ${before}ms`);
+  assert.ok(before <= 8 * HOUR, `the park must not exceed what was asked, got ${before}ms`);
 
   // the same model is still published after the refresh
   (cat as never as { replaceBySource(s: string, m: unknown[]): void }).replaceBySource("zen", [
@@ -29,7 +36,9 @@ test("a catalog refresh must NOT clear the park of a model it still lists", () =
   ]);
 
   const after = cat.cooldownRemaining("beam-free");
-  assert.ok(after > 7 * HOUR, `a surviving model keeps its park, got ${after}ms`);
+  assert.ok(after > 0, `a surviving model keeps its park, got ${after}ms`);
+  // It must not have been EXTENDED by the refresh either.
+  assert.ok(after <= before + 1_000, `the refresh must not lengthen the park: ${before} -> ${after}`);
   assert.equal(cat.isCoolingDown("beam-free"), true, "and stays in the cooldown branch");
 });
 

@@ -317,6 +317,19 @@ const IDENTITY_PHASE_MS = Math.floor(FAILED_WALK_DEADLINE_MS / 2);
 const FALLBACK_BUDGET_MS = envMs("BANSOS_FALLBACK_BUDGET_MS", 20_000);
 
 /**
+ * What the tail keeps back for the house IP.
+ *
+ * The tail ladder is free tier -> paid pool -> house IP, so the pool is asked first and
+ * must not be able to spend the clock the house needs. Reserving zero would mean a pool
+ * that uses the whole tail leaves the machine's own address exactly zero - the same
+ * starvation this file has fixed three times, just one stage further down.
+ *
+ * The house answers in ~1.8s (measured), so 5s covers it with room and still leaves 15s
+ * of a 20s tail for two six-second proxy exits.
+ */
+const HOUSE_RESERVE_MS = envMs("BANSOS_HOUSE_RESERVE_MS", 5_000);
+
+/**
  * The wall-clock ceiling for one caller's request, across EVERY identity.
  *
  * Each stage has its own budget (walk 8s, each WARP attempt 8s, each fallback 20s) and
@@ -2368,23 +2381,35 @@ export async function relayFetch(
     // everywhere still costs one bounded tail, not two.
     const tailDeadline = Date.now() + TAIL_BUDGET_MS;
     const tailLeft = (): number => Math.max(0, tailDeadline - Date.now());
-    // The pool's share is RESERVED, not left over.
+    // The ladder is free tier -> paid pool -> house IP, so the pool is asked FIRST and
+    // must not be allowed to spend the clock the house needs.
     //
-    // The house IP answers in ~1.8s, but a house IP that hangs would otherwise take the
-    // whole tail (min(FALLBACK_BUDGET_MS, tailLeft()) is the entire clock at the start)
-    // and leave the pool exactly zero - the same starvation this file has fixed three
-    // times elsewhere. So the direct fetch is capped at what is left MINUS the pool's
-    // reserve, and the pool always has room for its exits.
-    //
-    // The reserve is a FLOOR guarantee for the pool, not a cap on what it may ask: two
-    // exits' worth (12s) is reserved so a hanging house IP cannot starve the tail, and
-    // whatever the direct fetch leaves unspent becomes extra exits further down.
-    const proxyReserve = 2 * PROXY_MIN_EXIT_MS;
-    const directBudget = (): number => {
-      const left = tailLeft();
-      if (left <= 0) return 0;
-      return Math.min(FALLBACK_BUDGET_MS, Math.max(3_000, left - proxyReserve));
-    };
+    // This used to reserve for the pool and ask the house first, which put the most
+    // expensive-to-lose identity (the machine's own address, ~1.8s, no Vercel FOT) ahead
+    // of identities that are rented or borrowed. Ordering the pool last meant a spent
+    // pool could not be reached until the house had already failed, and on a per-IP
+    // gateway the house is usually the one that answers - so the pool sat configured and
+    // idle. Reserved the other way round, the pool draws on (tail - HOUSE_RESERVE_MS)
+    // and the house is guaranteed its budget no matter how long the pool takes.
+    const poolLeft = (): number => Math.max(0, tailLeft() - HOUSE_RESERVE_MS);
+    try {
+      // The free tier and the paid pool, in that order (see pickProxies: paid-first
+      // WITHIN the pool, free tier first in the LADDER - the free exits are replenished
+      // hourly and cost nothing, the paid ones cost money per request).
+      //
+      // Its own budget, for the same reason the house fetch has one: spending the walk's
+      // remainder would give it zero after a spent walk, and `fetchBounded` would then
+      // fabricate a 429 without asking. Measured 2026-11-19: 22 of 98 429s were
+      // fabricated that way - a real capacity source reported as a rate limit, which is
+      // exactly the failure this work exists to remove.
+      if (IP_BUCKET_TARGETS.has(u.origin) && !pastCeiling() && poolLeft() > 0) {
+        const viaProxy = await proxyAttempt(targetUrl, init, u, model, poolLeft());
+        if (viaProxy) return viaProxy;
+      }
+    } catch {
+      /* the pool threw: the house IP below is still worth asking */
+    }
+
     try {
       // The fallback gets its OWN budget, not what is left of the walk.
       //
@@ -2401,7 +2426,8 @@ export async function relayFetch(
         JSON.stringify({ error: { message: "request ceiling reached", type: "timeout_error" } }),
         { status: 504, headers: { "content-type": "application/json" } },
       );
-      const direct = await fetchBounded(targetUrl, init, directBudget());
+      const direct = await fetchBounded(targetUrl, init,
+        Math.min(FALLBACK_BUDGET_MS, Math.max(HOUSE_RESERVE_MS, tailLeft())));
       if (direct.status !== 429) {
         // The house IP served while the fleet refused: the strongest possible
         // per-IP evidence, and the WARP rotator needs it. Without this stamp the
@@ -2416,20 +2442,10 @@ export async function relayFetch(
       /* transport failure on the direct path: keep the relay's answer */
     }
 
-    // LAST resort on a per-IP gateway: the residential pool.
-    //
-    // It sits here, not before the walk, because a residential exit costs p50 4.08s
-    // while the fleet answers in p50 1.9s. In front of the walk it stole two thirds of
-    // the budget and made the lane WORSE (measured 2026-11-20: 13/16 with the pool
-    // pre-walk vs 16/16 without it). Here it can only add capacity to a request that
-    // has already failed everywhere else, which is exactly what a pool is for.
-    //
-    // Its own budget, for the same reason the house-IP fallback has one: spending the
-    // walk's remainder would give it zero after a spent walk.
-    if (IP_BUCKET_TARGETS.has(u.origin) && !pastCeiling() && tailLeft() > 0) {
-      const viaProxy = await proxyAttempt(targetUrl, init, u, model, tailLeft());
-      if (viaProxy) return viaProxy;
-    }
+    // The pool already ran ABOVE, before the house IP: it is the cheaper identity in
+    // every sense that matters (free tier costs nothing, paid costs one request) and the
+    // house address is the one that must never be burned. Nothing is left to try here -
+    // the WARP fallback below is a different identity and still runs.
   }
   // The post-walk fallback only when the order is relay-first. With warp-first the
   // identity was already tried above, and repeating it would pay the same 429 twice.

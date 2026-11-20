@@ -39,18 +39,22 @@ test("the pool is NOT a pre-walk identity", () => {
 test("the tail pool refuses an expired budget instead of striking the exit", () => {
   assert.match(src, /if \(!\(budgetMs > 0\)\) return null;/,
     "proxyAttempt must refuse an expired budget instead of fetching and striking the exit");
-  // ONE clock for the whole tail: the house IP and the pool are two budgets in
+  // ONE clock for the whole tail: the pool and the house IP are two stages in
   // sequence, and two budgets in sequence are one budget of their sum.
   assert.match(src, /const tailDeadline = Date\.now\(\) \+ TAIL_BUDGET_MS;/,
     "the tail must have its own single deadline");
   assert.match(src, /const tailLeft = \(\): number => Math\.max\(0, tailDeadline - Date\.now\(\)\);/,
     "the tail remainder must be derived from that one deadline");
-  assert.match(src, /proxyAttempt\(targetUrl, init, u, model, tailLeft\(\)\)/,
-    "the pool must draw the tail remainder, not a second budget");
+  assert.match(src, /proxyAttempt\(targetUrl, init, u, model, poolLeft\(\)\)/,
+    "the pool must draw the tail remainder minus the house reserve, not a second budget");
   assert.ok(!/proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/.test(src),
     "a second tail budget would let a doomed request pay 20s + 12s after the walk");
-  assert.match(src, /const direct = await fetchBounded\(targetUrl, init, directBudget\(\)\);/,
-    "the house-IP fetch must be capped so it cannot eat the pool's reserve");
+  // The reserve now protects the OTHER end: the pool runs first, so the house IP is the
+  // one that must be guaranteed its budget.
+  assert.match(src, /const poolLeft = \(\): number => Math\.max\(0, tailLeft\(\) - HOUSE_RESERVE_MS\);/,
+    "the pool must be capped so the house IP keeps its reserve");
+  assert.match(src, /Math\.min\(FALLBACK_BUDGET_MS, Math\.max\(HOUSE_RESERVE_MS, tailLeft\(\)\)\)/,
+    "the house fetch must take the tail remainder, floored at its reserve");
 });
 
 test("the tail is reachable on a per-IP gateway, not only on a long quota", () => {

@@ -64,7 +64,7 @@ test("the identity phase cannot starve the walk", () => {
     "the phase must never outlive the walk clock");
 });
 
-test("the pool is a TAIL fallback, not a pre-walk identity", () => {
+test("the pool is a TAIL stage, and the house IP comes AFTER it", () => {
   // The regression this pins: the pool sat in the pre-walk phase and stole two thirds
   // of the walk clock for a 4s identity, making the lane worse than no pool at all.
   const phase = egress.slice(
@@ -78,13 +78,25 @@ test("the pool is a TAIL fallback, not a pre-walk identity", () => {
 
   // And it must be reachable at the tail, on the tail's own clock, so a spent walk
   // still leaves the pool a chance to answer.
-  const tail = egress.slice(egress.indexOf("LAST resort on a per-IP gateway"));
-  assert.match(tail, /proxyAttempt\(targetUrl, init, u, model, tailLeft\(\)\)/,
-    "the tail must give the pool the tail remainder, not the walk's");
+  const tail = egress.slice(egress.indexOf("const tailDeadline"));
+  assert.match(tail, /proxyAttempt\(targetUrl, init, u, model, poolLeft\(\)\)/,
+    "the tail must give the pool the tail remainder minus the house reserve");
   assert.match(egress, /const TAIL_BUDGET_MS = envMs\("BANSOS_TAIL_BUDGET_MS", 20_000\);/,
-    "the tail budget must fund a house-IP turn plus two 6s exits");
+    "the tail budget must fund the pool plus a house-IP turn");
   assert.ok(!/proxyAttempt\(targetUrl, init, u, model, identityBudget\(\)\)/.test(egress),
     "the pool must never draw on the identity clock again");
+
+  // ORDER: the pool is asked BEFORE the house fetch. The house address is the identity
+  // that must never be burned, so it is the LAST resort; a metered or borrowed exit is
+  // cheaper to spend than it.
+  const poolAt = tail.indexOf("proxyAttempt(targetUrl, init, u, model, poolLeft())");
+  const houseAt = tail.indexOf("await fetchBounded(targetUrl, init,");
+  assert.ok(poolAt > 0 && houseAt > 0, "both tail stages must exist");
+  assert.ok(poolAt < houseAt,
+    "the pool must be asked before the house IP, so the house address is the final resort");
+  // And the pool must be unable to spend the clock the house needs.
+  assert.match(egress, /const poolLeft = \(\): number => Math\.max\(0, tailLeft\(\) - HOUSE_RESERVE_MS\);/,
+    "the pool must be capped so the house IP always has its budget left");
 });
 
 test("a refusal penalises the exit and continues", () => {
@@ -102,17 +114,16 @@ test("a refusal penalises the exit and continues", () => {
 test("the pool can be asked for an ordered set of exits", () => {
   assert.match(pool, /export function pickProxies\(limit = 3\): string\[\]/,
     "pickProxies must exist with a bounded default");
-  // PAID-FIRST, then least-recently-served within each tier. Sorting purely by lastOkAt
-  // put freshly harvested free exits (lastOkAt = 0, never served) ahead of the paid pool,
-  // so the shallow tier would have taken the slots of the 10/10 one.
-  assert.match(pool, /\.sort\(\(a, b\) => \(a\.free === b\.free \? a\.at - b\.at : a\.free \? 1 : -1\)\)/,
-    "paid exits must be asked before free ones, least-recently-served within each tier");
+  // FREE-FIRST, then least-recently-served within each tier: the paid pool is the
+  // backstop before the house IP, so a free exit that can answer must be asked first.
+  assert.match(pool, /\.sort\(\(a, b\) => \(a\.free === b\.free \? a\.at - b\.at : a\.free \? -1 : 1\)\)/,
+    "free exits must be asked before paid ones, least-recently-served within each tier");
   // One ordering rule only: pickProxy must not reimplement the choice.
   assert.match(pool, /export function pickProxy\(\): string \| null \{\n\s*\/\/[\s\S]*?\n\s*return pickProxies\(1\)\[0\] \?\? null;/,
     "pickProxy must delegate to pickProxies so the ordering rule cannot drift");
 });
 
-test("the free tier is a file-backed second tier, never the first", () => {
+test("the free tier is a file-backed tier that precedes the paid pool", () => {
   // A harvested free list churns hourly (measured: 2 of 5 survivors dead two hours
   // later), so it lives in a file the daemon re-reads on mtime change - not the unit env,
   // which would need a restart that drops in-flight requests.
@@ -120,9 +131,10 @@ test("the free tier is a file-backed second tier, never the first", () => {
     "the free list must be readable from a configurable file");
   assert.match(pool, /if \(st\.mtimeMs === _freeCache\.mtime\) return _freeCache\.list;/,
     "the file must be re-read only when it changes");
-  // Paid entries come first in the merged list, so a free exit can never displace one.
-  assert.match(pool, /const paid = configuredProxies\(\);\n\s*const out = \[\.\.\.paid\];\n\s*for \(const f of freeProxies\(\)\) if \(!out\.includes\(f\)\) out\.push\(f\);/,
-    "the merged pool must put the paid exits first");
+  // Free entries come first in the merged list: the paid pool is the LAST resort before
+  // the house IP, so it must never displace a free exit that could have served.
+  assert.match(pool, /const free = freeProxies\(\);\n\s*const out: string\[\] = \[\];\n\s*for \(const f of free\) if \(!out\.includes\(f\)\) out\.push\(f\);\n\s*for \(const p of configuredProxies\(\)\) if \(!out\.includes\(p\)\) out\.push\(p\);/,
+    "the merged pool must put the free exits first and the paid pool last");
   // A free exit recovers in ~10s, a paid one in minutes: one penalty for both would bench
   // a working free address eight ninths of the time.
   assert.match(pool, /const FREE_PROXY_PENALTY_MS = 12_000;/,
