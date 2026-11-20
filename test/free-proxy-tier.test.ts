@@ -15,7 +15,7 @@ const B = "http://u:p@10.0.0.2:8080";
 const F1 = "http://103.237.102.191:11111";
 const F2 = "http://216.125.18.67:3128";
 
-function fresh(env = {}, freeLines = null) {
+function fresh(env: { paid?: string } = {}, freeLines: string[] | null = null): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freepool-"));
   const file = path.join(dir, "free.txt");
   if (freeLines) fs.writeFileSync(file, freeLines.join("\n") + "\n");
