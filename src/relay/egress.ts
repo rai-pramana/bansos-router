@@ -1876,7 +1876,16 @@ export async function relayFetch(
         if (firstTimer) clearTimeout(firstTimer);
       }),
       new Promise<Attempt>((resolve) => {
-        firstTimer = setTimeout(() => resolve({ kind: "transport", url: candidates[0]!, timedOut: true }), FAILED_WALK_DEADLINE_MS);
+        // The first candidate belongs to the WALK, so it runs on the WALK's clock.
+        // A fresh FAILED_WALK_DEADLINE_MS here re-opened the budget the identity
+        // phase had already spent, which is the same "two budgets in sequence are
+        // one budget of their sum" mistake fixed twice already in this file.
+        // Measured 2026-11-20 17:47 on kilo: 19318ms = 8s identity phase + 8s first
+        // candidate + 3.3s house fallback, on a row that is refused in ~0.4s.
+        firstTimer = setTimeout(
+          () => resolve({ kind: "transport", url: candidates[0]!, timedOut: true }),
+          Math.max(1, remainingWalkBudget()),
+        );
       }),
     ]);
   } catch {
