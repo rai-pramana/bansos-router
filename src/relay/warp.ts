@@ -101,8 +101,45 @@ async function probeProxy(): Promise<boolean> {
   // Probed through the family-aware reader rather than one fixed host, because a
   // tunnel that only carries IPv6 answers `api.ipify.org` (A records only) with
   // nothing and used to be reported as "WARP unavailable" while it was up.
-  const id = await warpEgressIdentity();
-  return id.v4 !== null || id.v6 !== null;
+  //
+  // SHORT-CIRCUIT on the first family that answers, rather than waiting for both.
+  // Availability needs ONE working family, so waiting for the slower one is pure
+  // latency on the request path: measured 2026-11-20, IPv4 answered in 544ms and the
+  // /64 lookup in 864ms, so `Promise.all` made every cache-miss cost 864ms when 544ms
+  // already proved the tunnel was up. The full identity is only needed when rotating,
+  // which reads both families itself.
+  return new Promise<boolean>((resolve) => {
+    let pending = 2;
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      if (ok) {
+        settled = true;
+        resolve(true);
+        return;
+      }
+      if (--pending === 0) {
+        settled = true;
+        resolve(false);
+      }
+    };
+    void probeOne(EGRESS_V4_URL).then(done, () => done(false));
+    void probeOne(EGRESS_V6_URL).then(done, () => done(false));
+  });
+}
+
+/** Did one egress echo answer? Shape-agnostic: any body from a live tunnel counts. */
+async function probeOne(url: string): Promise<boolean> {
+  try {
+    const res = await fetch(url, {
+      proxy: WARP_PROXY_URL,
+      signal: AbortSignal.timeout(8_000),
+    } as RequestInit & { proxy: string });
+    await res.text().catch(() => "");
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 /**

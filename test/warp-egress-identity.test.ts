@@ -166,6 +166,41 @@ test("availability is proven by EITHER family, not just IPv4", async () => {
   }
 });
 
+test("availability short-circuits on the first family that answers", async () => {
+  // Availability needs ONE working family. Waiting for the slower one is pure latency
+  // on the request path: measured 2026-11-20, IPv4 answered in 544ms and the /64 in
+  // 864ms, so `Promise.all` cost 864ms per cache-miss when 544ms already proved the
+  // tunnel was up.
+  process.env.BANSOS_WARP_EGRESS = "1";
+  warp.resetWarpCache();
+  const original = globalThis.fetch;
+  let v6Settled = false;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("api64")) {
+      // A slow family must NOT hold the answer back once IPv4 has replied.
+      await new Promise((r) => setTimeout(r, 400));
+      v6Settled = true;
+      return new Response("2a09:bac5:d663:2e1e::1", { status: 200 });
+    }
+    return new Response("104.28.215.130", { status: 200 });
+  }) as typeof fetch;
+  try {
+    const t0 = Date.now();
+    assert.equal(await warp.warpAvailable(), true);
+    const elapsed = Date.now() - t0;
+    assert.ok(
+      elapsed < 350,
+      `availability must return as soon as ONE family answers, took ${elapsed}ms`,
+    );
+    assert.equal(v6Settled, false, "the slow family should still be in flight");
+  } finally {
+    globalThis.fetch = original;
+    warp.resetWarpCache();
+    process.env.BANSOS_WARP_EGRESS = "0";
+  }
+});
+
 test("a tunnel that answers neither family is unavailable", async () => {
   process.env.BANSOS_WARP_EGRESS = "1";
   warp.resetWarpCache();
