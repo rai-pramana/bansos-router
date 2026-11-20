@@ -178,3 +178,52 @@ test("a tunnel that answers neither family is unavailable", async () => {
     process.env.BANSOS_WARP_EGRESS = "0";
   }
 });
+
+test("rotation reports which family moved, without lying about IPv4", () => {
+  // Regression, caught 2026-11-20 against the live tunnel: the log said
+  // "ipv4 unchanged" for a rotation that changed 104.28.247.131 -> 104.28.215.130,
+  // because the condition compared the KEY to now.v4 (a statement about the IPv4
+  // PREFERENCE) instead of comparing before.v4 to now.v4 (a statement about the
+  // ADDRESS). The log is the only window onto a background rotation, so a wrong
+  // verdict there sends the next debugging session after the wrong thing.
+  const before = { v4: "104.28.247.131", v6: "2a09:bac5:d665:16dc" };
+
+  // Both families moved: a genuine new identity. No "unchanged" claim allowed.
+  const both = warp.describeChangedRotation(before, {
+    v4: "104.28.215.130",
+    v6: "2a09:bac5:d665:2646",
+  });
+  assert.ok(both.includes("rotated"), both);
+  assert.ok(!both.includes("ipv4 unchanged"), `IPv4 DID change: ${both}`);
+
+  // Only the /64 moved: real, but NOT a fresh bucket for an IPv4-only upstream.
+  const only64 = warp.describeChangedRotation(before, {
+    v4: "104.28.247.131",
+    v6: "2a09:bac5:d665:2646",
+  });
+  assert.ok(only64.includes("ipv4 unchanged"), only64);
+  assert.ok(only64.includes("2a09:bac5:d665:16dc -> 2a09:bac5:d665:2646"), only64);
+});
+
+test("a same-key rotation says the /64 moved when it did", () => {
+  const before = { v4: "104.28.215.130", v6: "2a09:bac5:d665:16dc" };
+
+  // Registration succeeded, /64 advanced, IPv4 did not: this is NOT a dry pool.
+  // Reporting it as a bare "SAME ip" is what made this host believe rotation was
+  // broken while it was working exactly as designed.
+  const moved = warp.describeSameKeyRotation(before, {
+    v4: "104.28.215.130",
+    v6: "2a09:bac5:d660:2e1e",
+  });
+  assert.ok(moved.includes("SAME ipv4 104.28.215.130"), moved);
+  assert.ok(moved.includes("but the /64 did move"), moved);
+  assert.ok(moved.includes("2a09:bac5:d665:16dc -> 2a09:bac5:d660:2e1e"), moved);
+
+  // Nothing moved at all: the plain verdict, no /64 claim.
+  const nothing = warp.describeSameKeyRotation(before, {
+    v4: "104.28.215.130",
+    v6: "2a09:bac5:d665:16dc",
+  });
+  assert.ok(nothing.includes("SAME ipv4"), nothing);
+  assert.ok(!nothing.includes("/64"), `nothing moved, so no /64 claim: ${nothing}`);
+});

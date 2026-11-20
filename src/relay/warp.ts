@@ -217,6 +217,43 @@ function fmtEgress(id: WarpEgress): string {
   return parts.length ? parts.join(" ") : "no address";
 }
 
+/**
+ * How to describe a rotation that landed on the SAME identity key.
+ *
+ * Exported and pure so the wording can be asserted directly. The log is the only
+ * window onto a background rotation, so a wrong verdict there sends the next
+ * debugging session after the wrong thing - which is exactly what happened: an
+ * earlier version compared `beforeKey === before.v4 && key === now.v4`, a statement
+ * about the IPv4 PREFERENCE rather than about the address, and so printed "ipv4
+ * unchanged" for a rotation that had changed 104.28.247.131 -> 104.28.215.130
+ * (caught 2026-11-20 against the live tunnel).
+ *
+ * Compare the addresses themselves. `before.v4 === now.v4` is the only honest test of
+ * "the IPv4 did not move".
+ */
+export function describeSameKeyRotation(before: WarpEgress, now: WarpEgress): string {
+  const key = identityKey(before);
+  const base = `rotation produced the SAME ipv4 ${key} - bucket unchanged`;
+  // The /64 moving while the IPv4 does not is REAL but buys nothing for an IPv4-only
+  // upstream. Say it, so a working registration is not mistaken for a broken one.
+  return before.v4 === now.v4 && before.v6 !== now.v6
+    ? `${base} (but the /64 did move ${before.v6 ?? "?"} -> ${now.v6 ?? "?"})`
+    : base;
+}
+
+/**
+ * How to describe a rotation that DID change the key.
+ *
+ * The suffix calls out a /64-only move, which is a real rotation that is nonetheless
+ * NOT a fresh bucket for kilo (no AAAA) or zen (global).
+ */
+export function describeChangedRotation(before: WarpEgress, now: WarpEgress): string {
+  const base = `rotated ${fmtEgress(before)} -> ${fmtEgress(now)}`;
+  return before.v4 === now.v4 && before.v6 !== now.v6
+    ? `${base} (ipv4 unchanged, /64 ${before.v6 ?? "?"} -> ${now.v6 ?? "?"})`
+    : base;
+}
+
 /** The egress identity the WARP proxy presents right now, IPv4 preferred, or null. */
 export async function warpEgressIp(): Promise<string | null> {
   return identityKey(await warpEgressIdentity());
@@ -336,13 +373,7 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
     } else if (!beforeKey || key !== beforeKey) {
       resetWarpCache();
       rotationLog(
-        `rotated ${beforeDesc} -> ${fmtEgress(now)} in ${Date.now() - t0}ms` +
-          // Say so explicitly when the /64 moved but the IPv4 did not: this is the
-          // case that used to be reported as a plain success, and it is NOT a fresh
-          // bucket for an IPv4-only upstream.
-          (beforeKey === before.v4 && key === now.v4 && before.v6 !== now.v6
-            ? ` (ipv4 unchanged, /64 ${before.v6 ?? "?"} -> ${now.v6 ?? "?"})`
-            : ""),
+        `${describeChangedRotation(before, now)} in ${Date.now() - t0}ms`,
       );
       return { ok: true, ip: key, ms: Date.now() - t0 };
     } else if (++sameKeyPolls >= SAME_KEY_POLLS_TO_CONCLUDE) {
@@ -366,13 +397,11 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
   //
   // The verdict is decided on whether the tunnel ANSWERED at the end, never on whether
   // some poll during the outage came back blank.
-  const moved64 = answeredAtLeastOnce && before.v6 !== lastSeen.v6;
   rotationLog(
     !answeredAtLeastOnce
       ? `tunnel never answered within ${POLL_BUDGET_MS}ms (was ${beforeDesc})`
       : beforeKey
-        ? `rotation produced the SAME ipv4 ${beforeKey} - bucket unchanged` +
-          (moved64 ? ` (but the /64 did move ${before.v6 ?? "?"} -> ${lastSeen.v6})` : "")
+        ? describeSameKeyRotation(before, lastSeen)
         : "rotation never produced an egress ip",
   );
   return { ok: false, ip: beforeKey ?? undefined, ms: Date.now() - t0 };
