@@ -14,6 +14,7 @@ import {
   warpAvailable,
 } from "./warp.js";
 import {
+  isFreeProxy,
   noteProxyFailed,
   noteProxyServed,
   pickProxies,
@@ -462,7 +463,9 @@ async function proxyAttempt(
       const res = await proxied();
       if (res.status !== 429 && res.status !== 402) {
         noteProxyServed(proxy);
-        return markRelayUsed(res, PROXY_IDENTITY_LABEL);
+        // Label the tier that actually served: "proxy" vs "proxy-free" is the only way to
+        // read back whether the free tier added capacity or just latency.
+        return markRelayUsed(res, isFreeProxy(proxy) ? FREE_PROXY_IDENTITY_LABEL : PROXY_IDENTITY_LABEL);
       }
       // This exit is spent, not broken: penalise briefly and move to the NEXT exit
       // rather than giving up on the pool.
@@ -2886,6 +2889,16 @@ export const WARP_IDENTITY_LABEL = "warp";
 /** A residential proxy exit, used for per-address gateways when both house and WARP are spent. */
 export const PROXY_IDENTITY_LABEL = "proxy";
 
+/**
+ * A FREE proxy exit, labelled apart from the paid pool.
+ *
+ * Both tiers answer the same request the same way, so without a distinct label there is
+ * no way to tell from the event log which one carried it - and the whole question about
+ * the free tier is whether it adds served requests or only latency. Separate labels make
+ * that a query instead of an argument.
+ */
+export const FREE_PROXY_IDENTITY_LABEL = "proxy-free";
+
 /** The house IP's own identity, used when the fleet is spent but this machine is not. */
 export const HOUSE_IDENTITY_LABEL = "house";
 
@@ -2894,7 +2907,7 @@ function markRelayUsed(res: Response, url: string): Response {
   // A relay served this origin: the per-IP evidence the WARP rotator needs. Without
   // it the rotator cannot tell "this WARP IP is spent" (rotate) from "the whole pool
   // is throttled" (rotating is pointless - measured: a fresh IP answered 429 too).
-  if (url !== WARP_IDENTITY_LABEL && url !== PROXY_IDENTITY_LABEL) noteNonWarpServed();
+  if (url !== WARP_IDENTITY_LABEL && url !== PROXY_IDENTITY_LABEL && url !== FREE_PROXY_IDENTITY_LABEL) noteNonWarpServed();
   try {
     const headers = new Headers(res.headers);
     headers.set(RELAY_USED_HEADER, url);
