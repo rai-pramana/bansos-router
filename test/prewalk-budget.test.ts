@@ -18,8 +18,8 @@ import path from "node:path";
 const src = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay", "egress.ts"), "utf8");
 
 test("WARP and the proxy pool draw from a single pre-walk deadline", () => {
-  assert.match(src, /const identityDeadline = Date\.now\(\) \+ FAILED_WALK_DEADLINE_MS;/,
-    "the pre-walk clock must exist");
+  assert.match(src, /const identityDeadline = Math\.min\(failDeadline, Date\.now\(\) \+ IDENTITY_PHASE_MS\);/,
+    "the pre-walk clock must exist, capped so the walk keeps a share");
   // both call sites must be handed the shared remainder, not the constant
   const warpCall = src.match(/warpAttempt\(targetUrl, init, u, model, ([^)]*)\)/g) || [];
   const proxyCall = src.match(/proxyAttempt\(targetUrl, init, u, model, ([^)]*)\)/g) || [];

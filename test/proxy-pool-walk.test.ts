@@ -19,21 +19,32 @@ const pool = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay"
 test("proxyAttempt walks more than one exit", () => {
   assert.match(egress, /const exits = pickProxies\(PROXY_EXITS_PER_ATTEMPT\);/,
     "the attempt must ask the pool for several exits, not one");
-  assert.match(egress, /for \(const proxy of exits\)/,
+  assert.match(egress, /for \(let i = 0; i < exits\.length; i\+\+\) \{\n\s*const proxy = exits\[i\]!;/,
     "a refused or hung exit must move to the NEXT exit");
 });
 
-test("the exits share ONE clock", () => {
+test("the exits share ONE clock, divided by the exits remaining", () => {
   // N exits with the full budget each would be N x budget - the sum-of-budgets bug
-  // this file keeps re-learning. Each exit must get only the remainder.
+  // this file keeps re-learning. Each exit must get only its fair share.
   assert.match(egress, /const deadline = Date\.now\(\) \+ budgetMs;/,
     "the attempt needs its own deadline");
-  assert.match(egress, /const left = remaining\(\);/,
-    "each exit must be handed the remainder");
+  assert.match(egress, /const exitsLeft = exits\.length - i;/,
+    "each exit must know how many siblings are still waiting");
+  assert.match(egress, /const left = Math\.max\(1, Math\.floor\(remaining\(\) \/ exitsLeft\)\);/,
+    "each exit must be handed its fair share of the remainder");
   assert.match(egress, /fetchWithWalkDeadline\(targetUrl, \{ \.\.\.init, proxy \} as RequestInit & \{ proxy: string \}, left\)/,
-    "the exit must be bounded by the remainder, not the constant");
+    "the exit must be bounded by that share, not the constant");
   assert.ok(!/fetchWithWalkDeadline\(targetUrl, \{ \.\.\.init, proxy \}[^)]*budgetMs\)/.test(egress),
     "no exit may be handed the whole budget");
+});
+
+test("the identity phase cannot starve the walk", () => {
+  // A phase that draws on the whole deadline leaves the walk zero time: measured
+  // 2026-11-20 18:30, an 8851ms failure where no relay was ever asked.
+  assert.match(egress, /const IDENTITY_PHASE_MS = Math\.floor\(FAILED_WALK_DEADLINE_MS \/ 2\);/,
+    "the identity phase must be capped below the walk budget");
+  assert.match(egress, /const identityDeadline = Math\.min\(failDeadline, Date\.now\(\) \+ IDENTITY_PHASE_MS\);/,
+    "the phase must never outlive the walk clock");
 });
 
 test("a refusal penalises the exit and continues", () => {

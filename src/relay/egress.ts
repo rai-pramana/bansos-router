@@ -261,6 +261,19 @@ const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
 const PROXY_EXITS_PER_ATTEMPT = 3;
 
 /**
+ * The share of the failure budget the pre-walk identity phase may spend.
+ *
+ * The phase (WARP then the proxy pool) exists to find a DIFFERENT identity; it is not
+ * the fleet walk and must not consume the walk's clock. Measured 2026-11-20 18:30: with
+ * the phase drawing on the full 8s deadline, a hung proxy exit left the walk zero time
+ * and the request failed at 8851ms without a single relay being asked.
+ *
+ * Half the budget is enough for WARP (~2.4s) plus a divided proxy share, and leaves the
+ * walk a real window on every request.
+ */
+const IDENTITY_PHASE_MS = Math.floor(FAILED_WALK_DEADLINE_MS / 2);
+
+/**
  * How long the POST-WALK fallbacks may take, measured separately from the walk.
  *
  * The walk deadline bounds the fleet; it says nothing about how long a different
@@ -383,19 +396,26 @@ async function proxyAttempt(
   const exits = pickProxies(PROXY_EXITS_PER_ATTEMPT);
   if (exits.length === 0) return null;
 
-  // ONE clock across the exits, and each exit gets only what is LEFT of it.
+  // ONE clock across the exits, and each exit gets only its FAIR SHARE of it.
   //
   // Asking a single exit meant a hung one ate the whole budget and the rest of the
   // pool was never tried - measured 2026-11-20 18:18: an 8005ms 429 on kilo while
-  // the pool had room. Asking each exit with the FULL budget would be the opposite
+  // the pool had room. Asking each exit with the full budget would be the opposite
   // mistake (the sum-of-budgets bug this file keeps re-learning): N exits would
   // then cost N x budget.
+  //
+  // Dividing by the exits REMAINING (not by N) is what makes a hung exit cheap: with
+  // three exits and 8s, the first gets 2.7s, so a hang costs 2.7s instead of 8s and
+  // the other two still get asked. Measured 2026-11-20 18:30: an 8851ms failure where
+  // one hung exit consumed the entire pre-walk clock.
   const deadline = Date.now() + budgetMs;
   const remaining = (): number => Math.max(0, deadline - Date.now());
 
-  for (const proxy of exits) {
-    const left = remaining();
-    if (left <= 0) break;
+  for (let i = 0; i < exits.length; i++) {
+    const proxy = exits[i]!;
+    const exitsLeft = exits.length - i;
+    const left = Math.max(1, Math.floor(remaining() / exitsLeft));
+    if (remaining() <= 0) break;
     // A refusal on ONE exit says nothing about the next one: they are different
     // addresses with their own rows, which is the whole reason the pool exists.
     const proxied = (): Promise<Response> =>
@@ -1822,7 +1842,8 @@ export async function relayFetch(
   // Safe to put first because it is still only ONE request: if WARP has no room it
   // answers 429 immediately and the fleet walk proceeds exactly as before. Set
   // BANSOS_EGRESS_ORDER=relay-first to restore the fleet-first order.
-  // ONE clock for the pre-walk identities.
+  // ONE clock for the pre-walk identities - and it is the WALK's clock, not a
+  // second one that starts later.
   //
   // WARP and the proxy pool each carried their own FAILED_WALK_DEADLINE_MS and run
   // back to back, so a doomed request paid 8s + 8s BEFORE the walk even started.
@@ -1831,11 +1852,17 @@ export async function relayFetch(
   // spent. Two budgets that run in sequence are one budget of their sum - the same
   // mistake the walk clock was introduced to fix (19247/21500/19806ms on 2026-11-19).
   //
-  // WARP goes first (cheapest, spends no Vercel FOT) and the pool gets what is left.
-  // The walk keeps its OWN full budget afterwards: asking a proxy exit is a different
-  // job from walking a relay family, and starving the walk is what produced the
-  // "0.4s 429 while a WARP IP was fresh" class of failures.
-  const identityDeadline = Date.now() + FAILED_WALK_DEADLINE_MS;
+  // `failDeadline` (not `now + FAILED_WALK_DEADLINE_MS`): the identity phase starts
+  // AFTER that deadline was stamped, so a fresh stamp made the phase outlive the
+  // walk's clock entirely and the walk then had zero time left - measured 2026-11-20
+  // 18:30, an 8851ms failure where the pool ate the whole budget and the fleet was
+  // never walked.
+  //
+  // Capped at IDENTITY_PHASE_MS rather than the whole deadline, so the walk ALWAYS
+  // keeps a real share of the clock. WARP goes first (cheapest, spends no Vercel
+  // FOT) and the pool gets what is left; `proxyAttempt` divides that by the exits
+  // remaining, so a hung exit costs a fraction rather than the lot.
+  const identityDeadline = Math.min(failDeadline, Date.now() + IDENTITY_PHASE_MS);
   const identityBudget = (): number => Math.max(0, identityDeadline - Date.now());
 
   let warpTried = false;
