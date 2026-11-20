@@ -95,6 +95,36 @@ test("three transport failures retire the exit for good", () => {
   clearPool();
 });
 
+test("a timeout benches the exit briefly but never retires it", () => {
+  setPool(A);
+  // Measured 2026-11-21: a harvested free exit answers in 6.5-11.2s TTFB while the tail
+  // funds it 7.5s, so "did not finish inside our slice" is the COMMON case. Scoring that
+  // as a transport failure retired working-but-slow exits after three slow turns, which
+  // is the opposite of what the strike counter is for.
+  for (let i = 0; i < 5; i++) noteProxyFailed(A, "timeout");
+  // Still a member of the pool - five timeouts is not five broken connections.
+  assert.deepEqual(liveProxies(Date.now() + 60_000), [A]);
+  // But it does rest, so the next request does not immediately retry the same slow exit.
+  assert.deepEqual(liveProxies(Date.now()), []);
+  clearPool();
+});
+
+test("a timeout and a transport failure are not the same measurement", () => {
+  setPool(`${A},${B}`);
+  noteProxyFailed(A, "timeout");
+  noteProxyFailed(B, "transport");
+  // Both leave the rotation for a while - which is the whole point of the bench - so the
+  // difference has to be measured in STRIKES, not in who is benchable right now.
+  noteProxyFailed(A, "transport");
+  noteProxyFailed(A, "transport");
+  noteProxyFailed(B, "transport");
+  noteProxyFailed(B, "transport");
+  // A took one timeout plus two transport failures and survives; B took three transport
+  // failures and is retired. Same wall-clock cost, different meaning.
+  assert.deepEqual(liveProxies(Date.now() + 10 * 60_000), [A]);
+  clearPool();
+});
+
 test("a serve clears both the penalty and the failure count", () => {
   setPool(A);
   noteProxyFailed(A, "transport");

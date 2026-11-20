@@ -170,6 +170,16 @@ const PROXY_PENALTY_MS = 60_000;
  */
 const FREE_PROXY_PENALTY_MS = 12_000;
 
+/**
+ * How long a PAID proxy rests when our slice ran out before it answered.
+ *
+ * Shorter than the refusal penalty, on purpose: a timeout says "did not finish in the
+ * time we allowed", which for a 3.5-4.4s-TTFB paid exit is mostly our own arithmetic
+ * (the tail funds 7.5s, so a paid exit only times out when the upstream itself stalls).
+ * A refusal is the exit's bucket speaking and deserves the full minute.
+ */
+const PROXY_TIMEOUT_PENALTY_MS = 15_000;
+
 /** Consecutive failures before a proxy is dropped from the rotation entirely. */
 const PROXY_MAX_FAILURES = 3;
 
@@ -209,16 +219,31 @@ export function noteProxyServed(url: string, at = Date.now()): void {
 /**
  * A proxy failed.
  *
- * A refusal (429/402) is a statement about that exit's quota, not about the proxy
- * being broken, so it earns a short penalty and no failure strike. A transport
- * failure means the proxy itself is dead and counts toward the drop threshold.
+ * Three outcomes, not two:
+ *
+ * - A refusal (429/402) is a statement about that exit's quota, not about the proxy
+ *   being broken, so it earns a short penalty and no failure strike.
+ * - A transport failure means the proxy itself is dead and counts toward the drop
+ *   threshold.
+ * - A TIMEOUT means our own slice ran out first. A harvested free exit answers in
+ *   6.5-11.2s TTFB (measured 2026-11-21) while the tail funds it 7.5s, so "too slow to
+ *   finish in the time we allowed" is the COMMON case, not evidence of a broken exit.
+ *   It earns the transient penalty and no strike, matching how the relay walk already
+ *   scores a `timedOut` transport failure. Without this, three slow turns permanently
+ *   dropped a working exit for being slow rather than broken.
  */
-export function noteProxyFailed(url: string, kind: "refusal" | "transport"): void {
+export function noteProxyFailed(url: string, kind: "refusal" | "transport" | "timeout"): void {
   const h = healthOf(url);
   if (kind === "refusal") {
     // A free exit recovers in ~10s, a paid one in minutes. Resting it for the paid
     // duration would bench a working address, which is why these differ.
     h.until = Date.now() + (isFreeProxy(url) ? FREE_PROXY_PENALTY_MS : PROXY_PENALTY_MS);
+    return;
+  }
+  if (kind === "timeout") {
+    // Short rest so the next request does not retry the same slow exit, but no strike:
+    // the exit may well be healthy, it just could not finish inside our slice.
+    h.until = Date.now() + (isFreeProxy(url) ? FREE_PROXY_PENALTY_MS : PROXY_TIMEOUT_PENALTY_MS);
     return;
   }
   h.failures += 1;

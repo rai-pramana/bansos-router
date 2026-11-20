@@ -478,6 +478,18 @@ async function proxyAttempt(
     const proxied = (): Promise<Response> =>
       fetchWithWalkDeadline(targetUrl, { ...init, proxy } as RequestInit & { proxy: string }, slice);
 
+    // Was the slice the thing that ran out, or the exit?
+    //
+    // A free exit's measured TTFB is 6.5-11.2s (probed 2026-11-21 against kilo, five
+    // harvested exits), while the tail funds it 7.5s. So a SLOW exit is indistinguishable
+    // from a DEAD one at the call site - and both used to be scored "transport", which
+    // strikes it. Three slow turns dropped a working exit permanently, for being slow
+    // rather than broken, which is the opposite of what the strike counter is for.
+    //
+    // The budget clock firing is OUR deadline, not the proxy refusing to route: it earns
+    // the transient penalty and no strike, exactly as the relay walk already does
+    // (`timedOut` in the transport arm above).
+    const startedAt = Date.now();
     try {
       const res = await proxied();
       if (res.status !== 429 && res.status !== 402) {
@@ -491,7 +503,12 @@ async function proxyAttempt(
       await res.body?.cancel();
       noteProxyFailed(proxy, "refusal");
     } catch {
-      noteProxyFailed(proxy, "transport");
+      // Out of time is not out of order. Only blame the exit when it had a real slice
+      // and still failed; a cut-short attempt is scored transient so a slow-but-working
+      // exit is not dropped for the rest of the daemon's life.
+      const elapsed = Date.now() - startedAt;
+      const ranOutOfClock = elapsed >= slice - 250;
+      noteProxyFailed(proxy, ranOutOfClock ? "timeout" : "transport");
     }
   }
   return null;

@@ -31,9 +31,19 @@ test("a quota rejection closes the probe lane for the upstream's own window", ()
   const marker = readMarker();
   assert.equal(marker.freeze, false);
   assert.equal(marker.source, "bansosd");
+  // The window is CLAMPED to the next UTC refill, so the only honest assertion is that
+  // it is closed and that it never outlives the refill. A fixed "> 5.9h" from a 6h
+  // request really asserted the wall clock: it failed for the last ~6 hours of every UTC
+  // day, when the clamp is shorter than the request.
+  const remaining = Number(marker.until) * 1000 - Date.now();
+  assert.ok(remaining > 0, `the lane must be closed, got ${remaining}ms`);
   assert.ok(
-    Number(marker.until) * 1000 - Date.now() > 5.9 * 60 * 60_000,
-    `until should be ~6h out, got ${Number(marker.until) * 1000 - Date.now()}ms`,
+    remaining <= 6 * 60 * 60_000 + 1_000,
+    `the window must not exceed what was asked, got ${remaining}ms`,
+  );
+  assert.ok(
+    remaining <= nextUtcMidnight() + 2_000,
+    `the window must never outlive the UTC refill, got ${remaining}ms`,
   );
 });
 
@@ -49,12 +59,22 @@ test("the marker uses epoch SECONDS so zen_quota_gate.py can read it", () => {
 });
 
 test("a later, longer window wins and a shorter one never shortens it", () => {
+  // A LONGER request only wins when it fits before the refill; past that the clamp makes
+  // both requests land on the same instant, so asserting "12h > 6h" was really asserting
+  // the wall clock. Compare against the clamp, not against a fixed number of hours.
   noteZenQuotaExhausted(6 * 60 * 60_000);
   const long = Number(readMarker().until);
   noteZenQuotaExhausted(60_000);
   assert.equal(Number(readMarker().until), long, "a shorter window must not shorten the gate");
+  // Whatever the clamp leaves, a shorter notice can never move it, and a longer one may
+  // only extend it up to the refill ceiling.
   noteZenQuotaExhausted(12 * 60 * 60_000);
-  assert.ok(Number(readMarker().until) > long, "a longer window extends the gate");
+  const extended = Number(readMarker().until);
+  assert.ok(extended >= long, "a longer window never shortens the gate");
+  assert.ok(
+    extended * 1000 - Date.now() <= nextUtcMidnight() + 2_000,
+    "but it still never outlives the UTC refill",
+  );
 });
 
 test("a successful zen request reopens the lane", () => {
@@ -99,7 +119,11 @@ test("the closed window is readable so a restart does not forget the park", () =
   // `until` is stored as ceil(epoch seconds), so a fresh window can read up to
   // one second PAST the requested length; anything meaningfully longer would
   // mean the window was re-stamped from now instead of from the refill moment.
-  assert.ok(remaining > 5.9 * 60 * 60_000 && remaining <= 6 * 60 * 60_000 + 1_000, `unexpected window ${remaining}`);
+  // The window is CLAMPED to the next UTC refill, so a fixed "> 5.9h" from a 6h request
+  // asserted the wall clock and failed for the last ~6 hours of every UTC day.
+  assert.ok(remaining > 0, `the lane must be closed, got ${remaining}`);
+  assert.ok(remaining <= 6 * 60 * 60_000 + 1_000, `unexpected window ${remaining}`);
+  assert.ok(remaining <= nextUtcMidnight() + 2_000, `the window must never outlive the refill, got ${remaining}`);
 
   // Past the deadline it reports open, so the lane cannot stay closed forever.
   assert.equal(zenQuotaClosedForMs(Date.now() + 7 * 60 * 60_000), 0);
@@ -135,10 +159,14 @@ test("a spent row closes only ITS OWN row, not the whole lane", () => {
   fs.rmSync(MARKER, { force: true });
   noteZenQuotaExhaustedForModel("nemotron-3.5-lightning-free", 6 * 60 * 60_000, "ne row spent");
 
-  // The exhausted row is closed.
+  // The exhausted row is closed. The window is clamped to the UTC refill, so assert the
+  // contract (closed, and no longer than the refill) rather than a fixed number of hours,
+  // which for a 6h request only holds for the first ~18 hours of each UTC day.
+  const rowLeft = zenQuotaClosedForModel("nemotron-3.5-lightning-free");
+  assert.ok(rowLeft > 0, "the exhausted row must be closed for the upstream's window");
   assert.ok(
-    zenQuotaClosedForModel("nemotron-3.5-lightning-free") > 5.9 * 60 * 60_000,
-    "the exhausted row must be closed for the upstream's window",
+    rowLeft <= nextUtcMidnight() + 2_000,
+    `the closed window must never outlive the refill, got ${rowLeft}`,
   );
 
   // A DIFFERENT row is untouched: it still has its own budget.
