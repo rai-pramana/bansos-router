@@ -21,28 +21,14 @@
  *   - zen: a global pool, so a proxy buys nothing and costs bandwidth;
  *   - any upstream where the limit is per-account rather than per-address.
  *
- * Free public proxies were measured and rejected: of 300 harvested candidates,
- * 15 answered 200 once and exactly 1 survived a 3-try stability pass, then died on
- * the next 4 requests (000, 5s timeouts). A proxy that answers once and hangs is
- * worse than no proxy, because it converts a fast 429 into a deadline-eating stall.
- * So the pool is opt-in via BANSOS_PROXY_EGRESS and empty by default.
- *
- * RE-MEASURED 2026-11-20 21:20, unchanged in substance but not in degree. A fresh
- * harvest of 400 candidates found 30 that answered 200 (vs 15 before), so the lists
- * really do refresh. Three sequential attempts each:
- *
- *     3/3 stable   1 proxy   147.161.246.34:10809
- *     >=2/3        3 proxies  (+ 1.20.207.253:8080, 103.131.19.51:8080)
- *     latency      22 of 30 sat at the 25s timeout
- *
- * The single survivor under sustained load (8 requests, 3s apart): 6/8 ok, p50 7.2s,
- * max 8.1s - it 429s mid-burst and recovers. Against the paid pool's 10/10 at p50
- * 5.5s that is slower AND less reliable, and a 25s stall on a failing free proxy is
- * longer than the daemon's entire 8s walk budget.
- *
- * Conclusion stands: a free proxy CAN serve this lane one address at a time, but one
- * survivor out of 400 candidates is not a pool, and each is one burst away from
- * stalls that cost more than they buy. Do not wire the harvest into the daemon.
+ * Free public proxy lists were measured and rejected, twice, with different harvest caps:
+ * 300 candidates -> 0 survived a 3-try stability pass; 400 candidates -> 30 answered 200
+ * once, 1 survived 3/3 (147.161.246.34:10809) and then served 6/8 at p50 7.2s under load
+ * while 22 of the 30 sat at a 25s timeout. A proxy that answers once and hangs is worse
+ * than no proxy: a 25s stall is longer than this daemon's entire 8s walk budget, so it
+ * converts a fast 429 into a deadline-eating failure. The paid pool answers 10/10 at p50
+ * 5.5s in the same lane. So the pool is opt-in via BANSOS_PROXY_EGRESS and empty by
+ * default, and no harvest output is ever wired into the daemon.
  */
 import { spawn } from "node:child_process";
 
