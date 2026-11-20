@@ -21,6 +21,7 @@ import {
   noteZenQuotaExhausted,
   noteZenQuotaExhaustedForModel,
   noteZenQuotaRecovered,
+  nextUtcMidnight,
   zenQuotaClosedForModel,
   zenQuotaClosedForMs,
 } from "./zen-gate";
@@ -2807,7 +2808,14 @@ async function runChatForward(
           message: errorMsg,
           upstream: currentUpstream.id,
           ...(upstreamRetryAfterMs !== undefined
-            ? { retryAfter: Math.ceil(upstreamRetryAfterMs / 1000) }
+            ? {
+                // The client is told when to come back, so it must hear the SAME
+                // promise the park made - never the raw header. That header drifts
+                // past the real refill (measured 2026-11-20: 75406s advertised while
+                // the reset was 73715s away), and echoing it verbatim tells the caller
+                // to wait 28 minutes longer than the bucket needs.
+                retryAfter: Math.ceil(Math.min(upstreamRetryAfterMs, nextUtcMidnight()) / 1000),
+              }
             : {}),
         },
       );

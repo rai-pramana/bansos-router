@@ -6,6 +6,7 @@ import {
 } from "../security/policy";
 import type { ModelDef, Upstream, UpstreamSource } from "../upstreams/types";
 import { CATALOG_FILE, RETIRED_FILE, readJson, writeJsonAtomic } from "./state";
+import { nextUtcMidnight } from "./zen-gate";
 
 const DEFAULT_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 15 * 60_000;
@@ -292,7 +293,19 @@ export class RuntimeCatalog {
   // every probe in the meantime would spend another request from the bucket
   // that is already empty, and the fleet would keep marking live relays dead.
   markQuotaExhausted(id: string, retryAfterMs?: number, reason?: { status: number; message: string }): void {
-    const ms = Math.min(Math.max(retryAfterMs ?? DEFAULT_COOLDOWN_MS, 1_000), QUOTA_COOLDOWN_MAX_MS);
+    // Never park PAST the upstream's own daily refill.
+    //
+    // The escalation timer drifts: measured 2026-11-20 03:27 UTC, the header said
+    // retry-after: 75383 (20.94h) while the reset was 20.53h away - 25 minutes of real
+    // capacity parked for nothing, per model row, every day. The header is an estimate
+    // that grows with repeated hits; the UTC midnight is the actual semaphore the
+    // upstream's daily counter resets on.
+    //
+    // So take the EARLIER of (header, next UTC midnight). A shorter header still wins,
+    // because that one is genuinely telling us to wait.
+    const toMidnight = nextUtcMidnight();
+    const asked = retryAfterMs ?? DEFAULT_COOLDOWN_MS;
+    const ms = Math.min(Math.max(Math.min(asked, toMidnight), 1_000), QUOTA_COOLDOWN_MAX_MS);
     this.coolUntil.set(id, Date.now() + ms);
     this.quotaParked.add(id);
     if (reason) this.parkReason.set(id, reason);
@@ -348,11 +361,17 @@ export class RuntimeCatalog {
    */
   restoreZenPark(windowMs: number, reason?: string, now = Date.now()): void {
     if (windowMs <= 0) return;
+    // Same rule as markQuotaExhausted: the on-disk marker is an ESTIMATE taken from a
+    // Retry-After header, and that header drifts past the real refill (measured
+    // 2026-11-20: 20.94h asked for a reset 20.53h away). Re-applying it verbatim on boot
+    // would park every zen model past a bucket that has already refilled, so the boot
+    // restore is clamped to the next UTC midnight too.
+    const capped = Math.min(windowMs, nextUtcMidnight() + 1_000);
     for (const model of this.models) {
       if (model.source !== "zen") continue;
       const until = this.coolUntil.get(model.id);
-      if (until !== undefined && until >= now + windowMs) continue;
-      this.coolUntil.set(model.id, now + windowMs);
+      if (until !== undefined && until >= now + capped) continue;
+      this.coolUntil.set(model.id, now + capped);
       this.quotaParked.add(model.id);
       // Carry the recorded reason so a repeat request still explains WHY,
       // instead of falling back to the generic cooldown sentence.
@@ -375,9 +394,13 @@ export class RuntimeCatalog {
       if (model.source !== "zen") continue;
       const entry = resolve(model.id);
       if (!entry || entry.windowMs <= 0) continue;
+      // Clamped to the next UTC refill for the same reason as restoreZenPark: these
+      // markers come from a drifting Retry-After header, and honouring one verbatim
+      // after a boot keeps a model parked past a bucket that already came back.
+      const capped = Math.min(entry.windowMs, nextUtcMidnight() + 1_000);
       const until = this.coolUntil.get(model.id);
-      if (until !== undefined && until >= now + entry.windowMs) continue;
-      this.coolUntil.set(model.id, now + entry.windowMs);
+      if (until !== undefined && until >= now + capped) continue;
+      this.coolUntil.set(model.id, now + capped);
       this.quotaParked.add(model.id);
       if (entry.reason) this.parkReason.set(model.id, { status: 429, message: entry.reason });
     }
