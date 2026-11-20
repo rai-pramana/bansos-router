@@ -21,14 +21,28 @@
  *   - zen: a global pool, so a proxy buys nothing and costs bandwidth;
  *   - any upstream where the limit is per-account rather than per-address.
  *
- * Free public proxy lists were measured and rejected, twice, with different harvest caps:
- * 300 candidates -> 0 survived a 3-try stability pass; 400 candidates -> 30 answered 200
- * once, 1 survived 3/3 (147.161.246.34:10809) and then served 6/8 at p50 7.2s under load
- * while 22 of the 30 sat at a 25s timeout. A proxy that answers once and hangs is worse
- * than no proxy: a 25s stall is longer than this daemon's entire 8s walk budget, so it
- * converts a fast 429 into a deadline-eating failure. The paid pool answers 10/10 at p50
- * 5.5s in the same lane. So the pool is opt-in via BANSOS_PROXY_EGRESS and empty by
- * default, and no harvest output is ever wired into the daemon.
+ * Free public proxy lists were measured and rejected, twice, with different harvest caps.
+ * A THIRD, deeper audit (2026-11-20 22:20) explains WHY the earlier numbers looked so bad
+ * and corrects the method - see ~/.hermes/skills/devops/zen-free-lane-recovery for the
+ * funnel. The decisive mistake was counting "alive" without checking the EGRESS:
+ *
+ *     7473 candidates from 14 sources
+ *      1337 answered a plain HTTP probe
+ *       881 of those reported OUR OWN address   <- transparent fall-through, ZERO capacity
+ *       456 had a real foreign egress
+ *       211 completed CONNECT + TLS to api.kilo.ai
+ *        67 also had a real egress              <- the honest usable count
+ *        23 served >=1x 200
+ *         2 were SOLID (6/6) and 3 GOOD (5/6)
+
+ * So free proxies DO work on this gateway, at 2 solid addresses per ~7500 candidates. But
+ * one stable proxy under a 5s-spaced probe returns 7/12 (429 -> recover ~10s -> ~5 serves
+ * -> spent again), and five together scored 8/15 with every 429 in the first round. That
+ * is a per-address BURST budget, not a dead proxy: the tunnel is fine, the row is briefly
+ * spent. A pool of them adds capacity only if the daemon treats a 429 as "come back in
+ * 10s" rather than as a verdict. The paid pool answers 10/10 at p50 5.5s in the same
+ * lane, so the pool stays opt-in via BANSOS_PROXY_EGRESS and no harvest output is wired
+ * into the daemon - but the reason is burst depth, not reachability.
  */
 import { spawn } from "node:child_process";
 
