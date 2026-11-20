@@ -46,16 +46,6 @@ export const KILO_MODELS: ModelDef[] = [
     compat: { supportsReasoningEffort: false, supportsDeveloperRole: false },
   }),
   modelDef({
-    id: "cohere/north-mini-code:free",
-    name: "North Mini Code Free",
-    source: "kilo",
-    reasoning: true,
-    contextWindow: 256_000,
-    maxTokens: 64_000,
-    input: ["text"],
-    compat: { supportsReasoningEffort: false, supportsDeveloperRole: false },
-  }),
-  modelDef({
     id: "nvidia/nemotron-3-ultra-550b-a55b:free",
     name: "Nemotron 3 Ultra Free",
     source: "kilo",
