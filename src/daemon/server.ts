@@ -1289,6 +1289,36 @@ export const TOOLS_UNSUPPORTED_RE = /(does not|doesn't|not) support(s)? (tools|t
 // model as unavailable.
 export const ZEN_MODEL_RETIRED_RE = /ModelDeprecated|Model is unavailable|model is not available|deprecated/i;
 
+/**
+ * zen's `403 FreeTierError` is not one failure - five unrelated causes share the status
+ * code and the type, and only the MESSAGE says which one (spec:
+ * `opencode-unlimited-proxy/docs/free-tier-gates.md`, "Not a gate: the region block").
+ *
+ * Treating them as one thing is expensive in both directions:
+ *   * a REGION BLOCK is not transient - no header, retry or relay will ever fix it, so
+ *     re-probing it every 30 minutes is pure waste;
+ *   * a GATE FAILURE (our request shape) is our own bug - parking the model hides it
+ *     behind a cooldown and makes it look like a quota problem;
+ *   * an AUTH problem needs a key, not a wait.
+ *
+ * Only the region case is terminal. The others are named so the log and the client
+ * message can say what is actually wrong instead of "upstream returned HTTP 403".
+ */
+export const ZEN_403_REGION_RE = /not available in your country|region|geo-?block/i;
+export const ZEN_403_GATE_RE = /can only be used from within OpenCode/i;
+const ZEN_403_AUTH_RE = /Authentication required|Unauthorized|invalid api key/i;
+const ZEN_403_UPGRADE_RE = /Upgrade Required/i;
+
+export type Zen403Kind = "region" | "gate" | "auth" | "upgrade" | "unknown";
+
+export function classifyZen403(message: string): Zen403Kind {
+  if (ZEN_403_REGION_RE.test(message)) return "region";
+  if (ZEN_403_GATE_RE.test(message)) return "gate";
+  if (ZEN_403_AUTH_RE.test(message)) return "auth";
+  if (ZEN_403_UPGRADE_RE.test(message)) return "upgrade";
+  return "unknown";
+}
+
 // some upstreams answer 200 and then put the failure in the first SSE frame
 export async function peekStreamError(
   res: Response,
@@ -2742,7 +2772,28 @@ async function runChatForward(
       }
 
       if (refused) {
-        catalog.markRefused(current.id, { status: upstreamRes.status, message: errorMsg });
+        // A zen 403 has five different meanings and only one of them is worth a park.
+        //
+        // A REGION BLOCK is terminal for this deployment: no relay, header or retry will
+        // change it, so re-probing every REFUSED_COOLDOWN_MS buys nothing. Everything
+        // else (a gate failure in OUR request shape, an auth problem, a stale client)
+        // is a real signal that must stay visible rather than be hidden behind a
+        // cooldown - the message carries the diagnosis and the log records the kind.
+        const zen403 =
+          currentUpstream.id === "zen" && upstreamRes.status === 403
+            ? classifyZen403(errorMsg)
+            : undefined;
+        if (zen403 === "region") {
+          catalog.markTerminalRefusal(current.id, {
+            status: 403,
+            message: `${errorMsg} (region block: no request shape or relay changes this)`,
+          });
+        } else {
+          if (zen403 && zen403 !== "unknown") {
+            errorMsg = `${errorMsg} (zen 403 kind: ${zen403})`;
+          }
+          catalog.markRefused(current.id, { status: upstreamRes.status, message: errorMsg });
+        }
       } else if (upstreamRes.status === 429) {
         const retryAfterMs = upstreamRetryAfterMs;
         // Free-tier exhaustion is a daily bucket, not a burst limit: park the

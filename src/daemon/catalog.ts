@@ -317,6 +317,20 @@ export class RuntimeCatalog {
     if (reason) this.parkReason.set(id, reason);
   }
 
+  /**
+   * Park a model for a reason that will NOT fix itself - a region block, a withdrawn
+   * model, a permanently invalid credential.
+   *
+   * Distinct from `markRefused` on purpose: that one is a probe-again-soon window for a
+   * transient refusal. Re-probing a region block every 30 minutes spends requests on a
+   * refusal that no relay, header or retry can change, so this uses the quota ceiling
+   * (still clamped to the next UTC refill by `markQuotaExhausted`) and is not treated as
+   * a cheap retry.
+   */
+  markTerminalRefusal(id: string, reason?: { status: number; message: string }): void {
+    this.markQuotaExhausted(id, QUOTA_COOLDOWN_MAX_MS, reason);
+  }
+
   isCoolingDown(id: string, now = Date.now()): boolean {
     const until = this.coolUntil.get(id);
     if (until === undefined) return false;

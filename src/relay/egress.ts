@@ -1348,7 +1348,7 @@ export async function relayFetch(
     | { kind: "ok"; url: string; res: Response; ms: number }
     | { kind: "quota"; url: string; res: Response; text: string }
     | { kind: "retry"; url: string; res: Response; text: string }
-    | { kind: "refusal"; url: string }
+    | { kind: "refusal"; url: string; res?: Response; text?: string }
     | { kind: "transport"; url: string; timedOut?: boolean };
 
   // ONE clock for the whole failure path.
@@ -1441,14 +1441,26 @@ export async function relayFetch(
       return { kind: "ok", url, res, ms: Date.now() - attemptStartedAt };
     }
     if (isRelayRefusal(res.status)) {
-      // A refusal is not a quota verdict and not a broken relay: it is a
-      // deployment that does not know this target.
-      try {
-        await res.body?.cancel();
-      } catch {
-        /* already closed */
+      // A 403 has TWO owners and they must not be confused.
+      //
+      //   * The RELAY refusing a target it was never taught: its own allowlist answers
+      //     403 with a short JSON body, and the right move is the next relay.
+      //   * The UPSTREAM refusing the request: zen answers `403 FreeTierError` for five
+      //     different reasons (region block, a broken request-shape gate, auth, a stale
+      //     client). Those bodies carry the diagnosis, and the daemon classifies them.
+      //
+      // Discard only the RELAY's own refusal ("forbidden target"), which is a short
+      // plain-text body the relay writes itself. ANY other 403 body came from the
+      // upstream and carries a diagnosis the daemon must classify.
+      //
+      // Measured 2026-11-20 against our own fleet: a relay refusing an unknown target
+      // answers 403 with the literal body `forbidden target` and no marker header, so
+      // the body is the only discriminator available.
+      const text = await res.text().catch(() => "");
+      if (/^forbidden( target)?$|target not allowlisted/i.test(text.trim())) {
+        return { kind: "refusal", url };
       }
-      return { kind: "refusal", url };
+      return { kind: "refusal", url, res, text };
     }
     let text = "";
     try {
@@ -1545,6 +1557,14 @@ export async function relayFetch(
       // A caller-side abort is not the relay's fault: penalising the address
       // would throw away a healthy relay because the client hung up.
       if (a.kind === "transport" && init.signal?.aborted) return;
+      // An UPSTREAM 403 is not the relay's fault either. It arrived THROUGH a working
+      // relay and says something about our request (or our region), so benching that
+      // address throws away healthy capacity - and on a fleet where every relay is
+      // equally able to deliver it, the walk would simply do the same thing 13 times.
+      if (a.kind === "refusal" && a.res && a.text !== undefined) {
+        last = new Response(a.text, { status: a.res.status, headers: a.res.headers });
+        return;
+      }
       // A TIMEOUT is not evidence that the address is spent.
       //
       // Measured 2026-11-19: the same relay answered in 1.5s and 30.8s within one
@@ -1938,6 +1958,13 @@ export async function relayFetch(
       record(a);
       if (a.kind === "ok") return markRelayUsed(a.res, a.url);
       if (a.kind === "transport" || a.kind === "refusal") {
+        // An UPSTREAM 403 travels through every relay identically: it is a verdict on
+        // our request shape or our region, not on the address. Walking the rest would
+        // ask 12 more relays the same question and get the same 403 - so stop here and
+        // let the daemon classify the body it carries.
+        if (a.kind === "refusal" && a.res && a.text !== undefined) {
+          return markFleetExhausted(last ?? a.res, false);
+        }
         if (i === rest.length - 1) {
           // No relay in the fleet forwards this target. Fall back to direct.
           return fetch(targetUrl, init);
