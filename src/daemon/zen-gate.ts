@@ -105,12 +105,25 @@ export function noteZenQuotaExhausted(retryAfterMs?: number, reason?: string): v
   // the fourth path that was not, so every external prober that reads it
   // (`zen_quota_gate.py check --prefix`) stayed quiet through the best part of the
   // window. A SHORTER header still wins: that one is genuinely telling us to wait.
-  const asked = retryAfterMs ?? fallback;
-  const untilMs = Math.max(now + Math.min(asked, fallback), now + 60_000);
+  // A 60s floor keeps a `retry-after: 0` from stamping a zero window - but the
+  // floor itself must not push past the refill, or the invariant this clamp
+  // exists for breaks in the last minute before midnight.
+  const asked = Math.min(retryAfterMs ?? fallback, fallback);
+  const untilMs = now + Math.max(asked, Math.min(60_000, fallback));
   const until = Math.ceil(untilMs / 1000);
   // Never shorten an existing window: the upstream window is the truth, and a
   // later retry may carry a slightly different rounding.
-  if (typeof marker.until === "number" && marker.until > until && marker.until * 1000 > now) {
+  //
+  // EXCEPT when the existing window outlives the refill: that is not a promise,
+  // it is the drift this clamp exists to remove, and a marker written by an older
+  // build carries it on disk. Measured 2026-11-20 after deploying the clamp: the
+  // live marker still held 'de' until 00:50 UTC and 'fl' until 00:41 UTC, because
+  // every request hit this early return and no path ever corrected them. Repairing
+  // it here means the first request after an upgrade fixes the row instead of
+  // leaving the whole monitoring fan-out quiet for the extra 50 minutes.
+  const refillAt = Math.ceil((now + fallback) / 1000);
+  const stale = typeof marker.until === "number" && marker.until > refillAt;
+  if (typeof marker.until === "number" && marker.until > until && marker.until * 1000 > now && !stale) {
     return;
   }
   stamp(
@@ -225,13 +238,23 @@ export function noteZenQuotaExhaustedForModel(
   // Same clamp as `noteZenQuotaExhausted`: the header drifts past the refill, and
   // this is the path that actually writes the per-prefix rows every external
   // prober reads. A shorter header still wins.
-  const asked = retryAfterMs ?? fallback;
-  const untilMs = Math.max(now + Math.min(asked, fallback), now + 60_000);
+  // A 60s floor keeps a `retry-after: 0` from stamping a zero window - but the
+  // floor itself must not push past the refill, or the invariant this clamp
+  // exists for breaks in the last minute before midnight.
+  const asked = Math.min(retryAfterMs ?? fallback, fallback);
+  const untilMs = now + Math.max(asked, Math.min(60_000, fallback));
   const until = Math.ceil(untilMs / 1000);
   const existing = marker.prefixes?.[prefix];
   // Never shorten an existing window: the upstream window is the truth, and a
   // later retry may carry a slightly different rounding.
-  if (typeof existing?.until === "number" && existing.until > until && existing.until * 1000 > now) {
+  //
+  // EXCEPT when the existing row outlives the refill: that is the drift this clamp
+  // removes, and a marker written by an older build keeps it on disk forever
+  // otherwise (measured 2026-11-20: 'de' stayed at 00:50 UTC, 'fl' at 00:41 UTC,
+  // while the reset is 00:00 UTC - every request hit the early return).
+  const refillAt = Math.ceil((now + fallback) / 1000);
+  const stale = typeof existing?.until === "number" && existing.until > refillAt;
+  if (typeof existing?.until === "number" && existing.until > until && existing.until * 1000 > now && !stale) {
     return;
   }
   const text =

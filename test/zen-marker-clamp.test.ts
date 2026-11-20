@@ -85,3 +85,35 @@ test("a row that is already closed keeps the LONGER window", () => {
   const second = readMarker().prefixes?.be!.until;
   assert.equal(second, first, "the window is never shortened by a later, smaller answer");
 });
+
+
+test("a marker written by an OLDER build is repaired on the next write", () => {
+  // The clamp alone was not enough: the "never shorten" rule made every request
+  // hit the early return, so a row stamped past the refill by a previous build
+  // stayed there forever. Measured 2026-11-20 after deploying the clamp.
+  const markerPath = zenGateMarkerPath();
+  fs.rmSync(markerPath, { force: true });
+  const now = Date.now();
+  const overLong = Math.ceil((now + nextUtcMidnight(now) + 3 * HOUR) / 1000);
+  fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+  fs.writeFileSync(
+    markerPath,
+    JSON.stringify({ until: overLong, reason: "legacy", prefixes: { de: { until: overLong, reason: "legacy" } } }),
+  );
+
+  noteZenQuotaExhaustedForModel("deepseek-v4.1-flash-free", 30 * HOUR);
+  const repaired = readMarker().prefixes?.de?.until;
+  assert.ok(typeof repaired === "number", "the de row must still exist after the repair");
+  assert.ok(
+    repaired <= Math.ceil((now + nextUtcMidnight(now) + 5_000) / 1000),
+    `a legacy over-long row must be repaired to the refill, got ${repaired}`,
+  );
+
+  fs.writeFileSync(markerPath, JSON.stringify({ until: overLong, reason: "legacy" }));
+  noteZenQuotaExhausted(30 * HOUR);
+  const whole = readMarker().until!;
+  assert.ok(
+    whole <= Math.ceil((now + nextUtcMidnight(now) + 5_000) / 1000),
+    `a legacy over-long whole-lane close must be repaired too, got ${whole}`,
+  );
+});
