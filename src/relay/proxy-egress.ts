@@ -21,28 +21,28 @@
  *   - zen: a global pool, so a proxy buys nothing and costs bandwidth;
  *   - any upstream where the limit is per-account rather than per-address.
  *
- * Free public proxy lists were measured and rejected, twice, with different harvest caps.
- * A THIRD, deeper audit (2026-11-20 22:20) explains WHY the earlier numbers looked so bad
- * and corrects the method - see ~/.hermes/skills/devops/zen-free-lane-recovery for the
- * funnel. The decisive mistake was counting "alive" without checking the EGRESS:
- *
- *     7473 candidates from 14 sources
- *      1337 answered a plain HTTP probe
- *       881 of those reported OUR OWN address   <- transparent fall-through, ZERO capacity
- *       456 had a real foreign egress
- *       211 completed CONNECT + TLS to api.kilo.ai
- *        67 also had a real egress              <- the honest usable count
- *        23 served >=1x 200
- *         2 were SOLID (6/6) and 3 GOOD (5/6)
+ Free public proxy lists were measured three times. A deep audit over 14 sources
+ (2026-11-20) found the numbers earlier runs reported were misleading because they
+ counted "alive" without checking the EGRESS:
 
- * So free proxies DO work on this gateway, at 2 solid addresses per ~7500 candidates. But
- * one stable proxy under a 5s-spaced probe returns 7/12 (429 -> recover ~10s -> ~5 serves
- * -> spent again), and five together scored 8/15 with every 429 in the first round. That
- * is a per-address BURST budget, not a dead proxy: the tunnel is fine, the row is briefly
- * spent. A pool of them adds capacity only if the daemon treats a 429 as "come back in
- * 10s" rather than as a verdict. The paid pool answers 10/10 at p50 5.5s in the same
- * lane, so the pool stays opt-in via BANSOS_PROXY_EGRESS and no harvest output is wired
- * into the daemon - but the reason is burst depth, not reachability.
+     7473 candidates
+      453 had a real, public egress   (of 1337 that answered a plain HTTP probe;
+                                       881 reported OUR OWN address - a transparent
+                                       fall-through that adds ZERO capacity - and 3
+                                       answered RFC1918, i.e. fabricated)
+       35 completed a full HTTPS request to api.kilo.ai/
+       18 served the gateway at least once
+        5 reached GOOD+ (ok >= 5 of 6 attempts)
+
+ A 429 from one of these is a CAPACITY statement, not a reachability one: the tunnel
+ worked and the address spent its row. One stable proxy probed every 5s gives
+ 7/12 (429 -> recover ~10s -> ~5 serves -> spent again), and five together scored
+ 12/16 (75%) when attempts were spaced 10s. So free proxies are a real but shallow
+ per-address BURST budget, never the 10/10 at p50 5.5s the paid pool delivers. A pool
+ of them raises the ceiling only if the caller retries on 429 and spaces attempts.
+
+ The pool therefore stays opt-in via BANSOS_PROXY_EGRESS and no harvest output is wired
+ into the daemon - the reason is burst depth, not reachability.
  */
 import { spawn } from "node:child_process";
 
