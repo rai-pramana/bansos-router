@@ -13,6 +13,12 @@ import {
   rotateWarpInBackground,
   warpAvailable,
 } from "./warp.js";
+import {
+  noteProxyFailed,
+  noteProxyServed,
+  pickProxy,
+  proxyEgressAvailable,
+} from "./proxy-egress.js";
 
 // only known keyless upstream origins may be targeted via the relay; each entry must equal an upstream chatUrl origin
 // must match each upstream's base-URL origin: LLM7_BASE_URL is
@@ -330,6 +336,54 @@ async function warpAttempt(
   // background rotation is usually finished before the next turn, so the latency is
   // paid once, by nobody.
   rotateWarpInBackground();
+  return null;
+}
+
+/**
+ * Try the request through a configured residential proxy.
+ *
+ * This is the same idea as `warpAttempt` with one difference that matters: the proxy
+ * pool has many exits, so a refusal moves to a DIFFERENT exit instead of burning a
+ * registration. Measured 2026-11-20 on kilo `baidu/ernie-5.5-flash-preview:free`:
+ * the house IP was 429 for 4+ minutes while three distinct residential exits each
+ * answered 200 in the same second.
+ *
+ * Only called for IP_BUCKET_TARGETS. On zen a proxy is pure cost: the pool there is
+ * shared across every address (6 residential ASes measured, one counter), so the
+ * request would spend bandwidth to receive the same 429.
+ *
+ * Bounded by the same walk budget as WARP, disarmed on header arrival, so a proxy
+ * that accepts the connection and then hangs cannot eat the deadline. That failure
+ * mode is real: `164.92.105.30:1080` from a public list answered twice, then hung
+ * for 5s on every subsequent request.
+ */
+async function proxyAttempt(
+  targetUrl: string,
+  init: RequestInit,
+  u: URL,
+  model: string | undefined,
+): Promise<Response | null> {
+  if (!(await proxyEgressAvailable())) return null;
+  const proxy = pickProxy();
+  if (!proxy) return null;
+
+  const proxied = (): Promise<Response> =>
+    fetchWithWalkDeadline(targetUrl, { ...init, proxy } as RequestInit & { proxy: string },
+      FAILED_WALK_DEADLINE_MS);
+
+  try {
+    const res = await proxied();
+    if (res.status !== 429 && res.status !== 402) {
+      noteProxyServed(proxy);
+      return markRelayUsed(res, PROXY_IDENTITY_LABEL);
+    }
+    // This exit is spent, not broken: penalise briefly and let the caller's walk
+    // (or the next request) pick a different exit.
+    await res.body?.cancel();
+    noteProxyFailed(proxy, "refusal");
+  } catch {
+    noteProxyFailed(proxy, "transport");
+  }
   return null;
 }
 
@@ -1744,6 +1798,20 @@ export async function relayFetch(
     if (viaWarp) return viaWarp;
   }
 
+  // A configured proxy pool is a THIRD identity, independent of the WARP order.
+  //
+  // This block used to sit inside the `warp-first` branch above, which meant that
+  // disabling WARP (`BANSOS_WARP_EGRESS=0`) silently disabled the proxy pool too -
+  // measured 2026-11-20: with WARP off and 6 healthy exits configured, the daemon
+  // served 1 of 12 requests while each exit answered 200 to a direct probe.
+  //
+  // Kept separate and gated only on the origin, because the pool is the fallback for
+  // exactly the case where WARP is unavailable or spent.
+  if (IP_BUCKET_TARGETS.has(u.origin)) {
+    const viaProxy = await proxyAttempt(targetUrl, init, u, model);
+    if (viaProxy) return viaProxy;
+  }
+
   // The FIRST candidate goes alone: on a healthy fleet it is the one that
   // answers, and racing would spend a request from every other address's
   // budget for nothing.
@@ -2624,6 +2692,9 @@ export const RELAY_USED_HEADER = "x-bansos-relay-used";
  */
 export const WARP_IDENTITY_LABEL = "warp";
 
+/** A residential proxy exit, used for per-address gateways when both house and WARP are spent. */
+export const PROXY_IDENTITY_LABEL = "proxy";
+
 /** The house IP's own identity, used when the fleet is spent but this machine is not. */
 export const HOUSE_IDENTITY_LABEL = "house";
 
@@ -2632,7 +2703,7 @@ function markRelayUsed(res: Response, url: string): Response {
   // A relay served this origin: the per-IP evidence the WARP rotator needs. Without
   // it the rotator cannot tell "this WARP IP is spent" (rotate) from "the whole pool
   // is throttled" (rotating is pointless - measured: a fresh IP answered 429 too).
-  if (url !== WARP_IDENTITY_LABEL) noteNonWarpServed();
+  if (url !== WARP_IDENTITY_LABEL && url !== PROXY_IDENTITY_LABEL) noteNonWarpServed();
   try {
     const headers = new Headers(res.headers);
     headers.set(RELAY_USED_HEADER, url);

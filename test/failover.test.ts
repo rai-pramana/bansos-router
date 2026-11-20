@@ -4,6 +4,7 @@ import http from "node:http";
 import { RuntimeCatalog } from "../src/daemon/catalog";
 import { createServer, isQuotaExhaustion, parseRetryAfterMs, peekStreamError, pickFailover, retryAfterFromMessage, stageVerdictError, streamToChatResponse } from "../src/daemon/server";
 import { RateLimiter } from "../src/daemon/rate-limit";
+import { nextUtcMidnight } from "../src/daemon/zen-gate";
 import { normalizeSecurityConfig } from "../src/security/policy";
 import type { Logger } from "../src/logger";
 import type { ModelDef, Upstream } from "../src/upstreams/types";
@@ -379,13 +380,22 @@ test("a restart re-parks only zen quota models, for the remaining window", () =>
   assert.equal(cat.isCoolingDown("kilo-free"), false, "other upstreams are untouched");
 
   // A window already known to be longer is never shortened.
+  //
+  // The park is clamped to the next UTC midnight (a retry-after that drifts past the
+  // reset must not park the model beyond it), so the surviving window depends on the
+  // TIME OF DAY the test runs. Asserting a fixed 19h made this test pass after 19:00
+  // UTC and fail before it - a time bomb, not a regression. Compare against the
+  // clamp's own bound instead.
   const longer = new RuntimeCatalog([fakeUpstream("zen")], logger());
   longer.seed([zen]);
   longer.markQuotaExhausted("zen-free", 20 * 60 * 60_000);
   longer.restoreZenPark(window);
+  const surviving = longer.cooldownRemaining("zen-free");
+  // nextUtcMidnight() returns a DURATION (ms until midnight), not a timestamp.
+  const untilMidnight = nextUtcMidnight();
   assert.ok(
-    longer.cooldownRemaining("zen-free") > 19 * 60 * 60_000,
-    "a longer existing park survives the boot restore",
+    surviving >= window && surviving <= untilMidnight + 1_000,
+    `the park survives the boot restore and is bounded by the reset (got ${surviving}ms, window ${window}ms, midnight ${untilMidnight}ms)`,
   );
 
   // A zero/expired window must not park anything.
