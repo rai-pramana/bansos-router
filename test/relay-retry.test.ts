@@ -18,6 +18,7 @@ import {
   isPerAddressMetered,
   type RelayState,
 } from "../src/relay/egress";
+import { resetProxyEgressCache } from "../src/relay/proxy-egress";
 
 // zen meters its free tier per relay AND per model, so a 429 from one relay is
 // not a verdict on the model: measured 148/159 relays served deepseek while 11
@@ -85,6 +86,17 @@ beforeEach(() => {
   // isolate.ts preload.)
   resetRelayRetryState();
   process.env.BANSOS_RELAY_RANK = NO_RANK;
+  // Hermetic by default: the proxy pool must be EMPTY unless a test sets it up. Without
+  // this, a test file inherits the machine's real pool - BANSOS_PROXY_EGRESS from the
+  // unit env plus the harvested ~/.bansos/free-proxies.txt - so any assertion counting
+  // `proxy`-marked fetches measures the host rather than the code (measured: "2 !== 0"
+  // in the dead-fleet test, from 2 real free exits).
+  delete process.env.BANSOS_PROXY_EGRESS;
+  process.env.BANSOS_FREE_PROXY_FILE = path.join(
+    fs.mkdtempSync(path.join(os.tmpdir(), "bansos-retry-pool-")),
+    "free-proxies.txt",
+  );
+  resetProxyEgressCache();
   // The last-good map persists to disk on purpose, so a test that triggers a
   // save would otherwise decide which relay the NEXT test starts on.
   try {
@@ -466,8 +478,14 @@ test("a dead fleet still reaches the WARP egress on a per-IP gateway", async () 
       body: '{"model":"baidu/ernie-5.5-flash-preview:free"}',
     });
     assert.equal(res.status, 429, "with WARP disabled the upstream 429 is what the caller sees");
-    const proxied = calls.filter((c) => (c as { proxy?: string }).proxy);
-    assert.equal(proxied.length, 0, "no proxied request may be made while WARP is disabled");
+    // Only the WARP egress counts here. The proxy pool uses the same `proxy` marker on
+    // fetch, so asserting "zero proxied calls" conflated two identities and failed the
+    // moment the pool became reachable (it is asked before the house IP by design).
+    const warped = calls.filter((c) => {
+      const proxy = (c as { proxy?: string }).proxy;
+      return typeof proxy === "string" && proxy.includes(":40000");
+    });
+    assert.equal(warped.length, 0, "no WARP request may be made while WARP is disabled");
   } finally {
     delete process.env.BANSOS_WARP_EGRESS;
     resetWarpCache();
