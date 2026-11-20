@@ -2332,6 +2332,19 @@ export async function relayFetch(
     // everywhere still costs one bounded tail, not two.
     const tailDeadline = Date.now() + TAIL_BUDGET_MS;
     const tailLeft = (): number => Math.max(0, tailDeadline - Date.now());
+    // The pool's share is RESERVED, not left over.
+    //
+    // The house IP answers in ~1.8s, but a house IP that hangs would otherwise take the
+    // whole tail (min(FALLBACK_BUDGET_MS, tailLeft()) is the entire clock at the start)
+    // and leave the pool exactly zero - the same starvation this file has fixed three
+    // times elsewhere. So the direct fetch is capped at what is left MINUS the pool's
+    // reserve, and the pool always has room for its exits.
+    const proxyReserve = PROXY_EXITS_PER_ATTEMPT * PROXY_MIN_EXIT_MS;
+    const directBudget = (): number => {
+      const left = tailLeft();
+      if (left <= 0) return 0;
+      return Math.min(FALLBACK_BUDGET_MS, Math.max(3_000, left - proxyReserve));
+    };
     try {
       // The fallback gets its OWN budget, not what is left of the walk.
       //
@@ -2348,7 +2361,7 @@ export async function relayFetch(
         JSON.stringify({ error: { message: "request ceiling reached", type: "timeout_error" } }),
         { status: 504, headers: { "content-type": "application/json" } },
       );
-      const direct = await fetchBounded(targetUrl, init, Math.min(FALLBACK_BUDGET_MS, tailLeft() || FALLBACK_BUDGET_MS));
+      const direct = await fetchBounded(targetUrl, init, directBudget());
       if (direct.status !== 429) {
         // The house IP served while the fleet refused: the strongest possible
         // per-IP evidence, and the WARP rotator needs it. Without this stamp the

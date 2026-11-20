@@ -49,8 +49,8 @@ test("the tail pool refuses an expired budget instead of striking the exit", () 
     "the pool must draw the tail remainder, not a second budget");
   assert.ok(!/proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/.test(src),
     "a second tail budget would let a doomed request pay 20s + 12s after the walk");
-  assert.match(src, /fetchBounded\(targetUrl, init, Math\.min\(FALLBACK_BUDGET_MS, tailLeft\(\) \|\| FALLBACK_BUDGET_MS\)\)/,
-    "the house-IP fetch must also respect the tail clock");
+  assert.match(src, /const direct = await fetchBounded\(targetUrl, init, directBudget\(\)\);/,
+    "the house-IP fetch must be capped so it cannot eat the pool's reserve");
 });
 
 test("the tail is reachable on a per-IP gateway, not only on a long quota", () => {

@@ -47,7 +47,20 @@ function rotationLog(msg: string): void {
   }
 }
 
-/** Where the WARP client exposes its local HTTP proxy (Mode: WarpProxy). */
+/**
+ * `proxy:` is a BUN extension to fetch; Node's undici ignores it SILENTLY.
+ *
+ * Measured 2026-11-20 on this host, same code, same tunnel up:
+ *
+ *   bun  -> v4 104.28.215.130 /64 2a09:bac5:d667:16dc   (through WARP)
+ *   node -> v4 45.249.224.235  (the HOUSE IP; the option was dropped)
+ *
+ * So every probe here returns the house address when the module runs under Node -
+ * no error, just a plausible-looking wrong answer. The daemon runs under bun
+ * (`ExecStart=.../bun .../bansos start`), which is the only reason this works in
+ * production. When debugging a "WARP shows the house IP" report, check the runtime
+ * before suspecting the tunnel.
+ */
 export const WARP_PROXY_URL = process.env.BANSOS_WARP_PROXY ?? "http://127.0.0.1:40000";
 
 /**
@@ -288,17 +301,38 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
   // was not the same address, it was NO answer yet.
   const POLL_BUDGET_MS = 30_000;
   const pollUntil = Date.now() + POLL_BUDGET_MS;
-  let sawNoAddress = false;
-  // The last identity observed, so a /64-only move can be reported as such instead
-  // of vanishing into a "SAME ip" verdict.
-  let lastSeen: WarpEgress = { v4: null, v6: null };
+  // The last identity that carried an address. This - not "did we ever see a blank
+  // poll" - is what decides the failure verdict below.
+  //
+  // Measured 2026-11-20, and it caught a real misclassification: a rotation dropped
+  // the tunnel for a few seconds (expected: registration delete removes it), so early
+  // polls returned nothing, then the tunnel came back with a NEW /64 but the SAME
+  // IPv4. The old code remembered the blank polls and reported "tunnel never answered
+  // within 30000ms" - the opposite of the truth, and it hid that the /64 had moved.
+  // The blank polls during an outage are the NORMAL case, not evidence of failure.
+  let lastSeen: WarpEgress = before;
+  let answeredAtLeastOnce = false;
+  // Consecutive polls that returned the SAME key as before the rotation.
+  //
+  // Without this the poll burns the full 30s budget whenever the IPv4 does not move -
+  // measured 2026-11-20: a rotation whose v4 stayed put took 34.1s end to end, and the
+  // tunnel had actually been back within a few seconds. The extra 27s bought nothing:
+  // once the tunnel answers, its address IS the registration's address. Requiring a
+  // few consecutive identical answers separates "this registration landed on the old
+  // IPv4" (conclude, cheap) from "the tunnel is flapping and might still change"
+  // (keep polling).
+  let sameKeyPolls = 0;
+  const SAME_KEY_POLLS_TO_CONCLUDE = 4;
   while (Date.now() < pollUntil) {
     const now = await warpEgressIdentity();
     const key = identityKey(now);
-    if (now.v4) lastSeen = now;
-    else if (now.v6) lastSeen = { v4: lastSeen.v4, v6: now.v6 };
+    if (key) {
+      answeredAtLeastOnce = true;
+      lastSeen = now;
+    }
     if (!key) {
-      sawNoAddress = true;
+      /* tunnel is mid-rotation: expected, not a failure */
+      sameKeyPolls = 0;
     } else if (!beforeKey || key !== beforeKey) {
       resetWarpCache();
       rotationLog(
@@ -311,6 +345,11 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
             : ""),
       );
       return { ok: true, ip: key, ms: Date.now() - t0 };
+    } else if (++sameKeyPolls >= SAME_KEY_POLLS_TO_CONCLUDE) {
+      // The tunnel is back and stable on the OLD key: this registration did not buy a
+      // new bucket. Conclude now rather than waiting out a budget that cannot change
+      // the answer.
+      break;
     }
     // Same address so far (or no answer yet): wait a moment, never past the budget.
     const left = pollUntil - Date.now();
@@ -325,17 +364,15 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
   // small Cloudflare address pool - and collapsing them into one message is how the
   // 6s-vs-12s bug above stayed hidden.
   //
-  // The /64 is included when it DID move, because that combination ("IPv4 same, /64
-  // new") is not a dry pool: the registration succeeded and only the family this
-  // host cannot use advanced. Reporting it as a plain "SAME ip" is what made this
-  // host believe rotation was broken when it was working exactly as designed.
-  const moved64 = before.v6 !== lastSeen.v6 && lastSeen.v6 !== null;
+  // The verdict is decided on whether the tunnel ANSWERED at the end, never on whether
+  // some poll during the outage came back blank.
+  const moved64 = answeredAtLeastOnce && before.v6 !== lastSeen.v6;
   rotationLog(
-    sawNoAddress
+    !answeredAtLeastOnce
       ? `tunnel never answered within ${POLL_BUDGET_MS}ms (was ${beforeDesc})`
       : beforeKey
         ? `rotation produced the SAME ipv4 ${beforeKey} - bucket unchanged` +
-          (moved64 ? ` (/64 did move ${before.v6 ?? "?"} -> ${lastSeen.v6})` : "")
+          (moved64 ? ` (but the /64 did move ${before.v6 ?? "?"} -> ${lastSeen.v6})` : "")
         : "rotation never produced an egress ip",
   );
   return { ok: false, ip: beforeKey ?? undefined, ms: Date.now() - t0 };
