@@ -1387,16 +1387,35 @@ function relayCandidates(state: RelayState, now: number, target?: URL, model?: s
   const ranked = rankedRelays();
   for (const u of ranked) push(u);
   for (const r of state.relays) push(r.url);
+  // One address, one request at a time.
+  //
+  // A relay URL is one egress address, and the upstream bucket is keyed on that
+  // address, so two concurrent requests through the SAME relay spend one row
+  // twice and the second one walks. Measured 2026-11-20 on the pinned self-hosted
+  // relay (0.5 vCPU, single thread): success fell 77.6% -> 56.4% -> 47.8% -> 30.6%
+  // as in-flight requests went 1 -> 2 -> 3 -> 4+, and it burned 720s of pure
+  // waiting in six hours (40% of all time spent there). WARP, which spreads over
+  // its own tunnel, stayed at 99.7-100% at every level - so this is the address,
+  // not the load.
+  //
+  // The sticky head already refuses to collect a MoA turn (IP_BUCKET_STICKY_CONCURRENCY).
+  // This is the same rule applied to the WHOLE list: a busy candidate is not
+  // dropped (it may be the only capacity left) - it is simply tried last, after
+  // every idle address has had its chance.
+  const idle: string[] = [];
+  const busy: string[] = [];
+  for (const u of out) ((_inflight.get(u) ?? 0) > 0 ? busy : idle).push(u);
+  const free = idle.concat(busy);
   const stickyHead =
     ipBucket && lastGood && lastGood.until > now && !stickyBusy && lastGood.count < IP_BUCKET_STICKY_USES;
-  if (spread && !stickyHead && out.length > 1) {
+  if (spread && !stickyHead && free.length > 1) {
     // Rotate the list so consecutive requests start on a different relay.
     // The cursor is per (origin, model): each model has its own daily bucket
     // per address, so two different models must not share one rotation
     // position - they would land on the same address together and drain it
     // twice as fast.
-    const off = nextSpreadOffset(target!.origin, model, out.length);
-    const rotated = out.slice(off).concat(out.slice(0, off));
+    const off = nextSpreadOffset(target!.origin, model, free.length);
+    const rotated = free.slice(off).concat(free.slice(0, off));
     // Interleave FAMILIES at the head.
     //
     // The 161 Vercel relays spend ONE shared bucket upstream (measured twice
@@ -1408,9 +1427,15 @@ function relayCandidates(state: RelayState, now: number, target?: URL, model?: s
     // Round-robin by family, so the first N candidates are N different egress
     // identities. Cost when Vercel is healthy: nothing - the head is still a
     // Vercel relay, and the sticky window still applies.
-    return interleaveByFamily(rotated);
+    //
+    // Interleaved in TWO passes so the family round-robin cannot drag a busy
+    // address back in front of an idle one - that would undo the partition above.
+    const idleSet = new Set(idle);
+    const rotIdle = rotated.filter((u) => idleSet.has(u));
+    const rotBusy = rotated.filter((u) => !idleSet.has(u));
+    return interleaveByFamily(rotIdle).concat(interleaveByFamily(rotBusy));
   }
-  return out;
+  return free;
 }
 
 /**

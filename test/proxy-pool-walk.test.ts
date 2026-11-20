@@ -99,3 +99,35 @@ test("the pool can be asked for an ordered set of exits", () => {
   assert.match(pool, /\.sort\(\(a, b\) => a\.at - b\.at\)/,
     "the exits must keep the least-recently-served ordering");
 });
+
+/**
+ * One address, one request at a time - across the WHOLE candidate list.
+ *
+ * A relay URL is one egress address and the upstream bucket is keyed on that
+ * address, so concurrent requests through the SAME relay spend one row twice and
+ * all but one walk. The sticky head knew this (IP_BUCKET_STICKY_CONCURRENCY) but
+ * the list behind it did not.
+ *
+ * Measured 2026-11-20 on the pinned self-hosted relay (0.5 vCPU, single thread):
+ * success fell 77.6% -> 56.4% -> 47.8% -> 30.6% as in-flight went 1 -> 2 -> 3 -> 4+,
+ * burning 720s of pure waiting in six hours (40% of the time spent there). WARP
+ * stayed 99.7-100% at every level, so the cause is the address, not the load.
+ */
+test("a busy address is tried AFTER every idle one, not dropped", () => {
+  assert.match(egress, /for \(const u of out\) \(\(_inflight\.get\(u\) \?\? 0\) > 0 \? busy : idle\)\.push\(u\);/,
+    "the candidate list must be partitioned by in-flight state");
+  assert.match(egress, /const free = idle\.concat\(busy\);/,
+    "busy candidates are kept, just moved behind the idle ones");
+  assert.match(egress, /return free;/,
+    "the partition must survive to the returned list");
+});
+
+test("the family interleave cannot drag a busy address back in front", () => {
+  // interleaveByFamily() round-robins by family, which would happily put a busy
+  // Vercel relay ahead of an idle one from the same family. Two passes keep the
+  // partition intact.
+  assert.match(egress, /const rotIdle = rotated\.filter\(\(u\) => idleSet\.has\(u\)\);/,
+    "idle candidates are interleaved among themselves");
+  assert.match(egress, /return interleaveByFamily\(rotIdle\)\.concat\(interleaveByFamily\(rotBusy\)\);/,
+    "idle family-round-robin must come entirely before the busy one");
+});
