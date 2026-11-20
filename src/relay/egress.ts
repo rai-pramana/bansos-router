@@ -261,6 +261,19 @@ const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
 const PROXY_EXITS_PER_ATTEMPT = 3;
 
 /**
+ * The least time an exit may be given, whatever the division says.
+ *
+ * A residential exit answers a real kilo turn in ~2.3s (measured 2026-11-20 across all
+ * six configured exits: 2.10, 2.28, 2.31, 2.32, 2.38, 2.53s). Dividing a 4s identity
+ * phase by three exits yields 1.33s each, which would time out EVERY healthy exit and
+ * turn the pool into dead weight - a regression this constant exists to prevent.
+ *
+ * 3s covers the measured spread with headroom. An exit that has not answered in 3s is
+ * hung, not slow, and the next one deserves the remainder.
+ */
+const PROXY_MIN_EXIT_MS = 3_000;
+
+/**
  * The share of the failure budget the pre-walk identity phase may spend.
  *
  * The phase (WARP then the proxy pool) exists to find a DIFFERENT identity; it is not
@@ -268,10 +281,12 @@ const PROXY_EXITS_PER_ATTEMPT = 3;
  * the phase drawing on the full 8s deadline, a hung proxy exit left the walk zero time
  * and the request failed at 8851ms without a single relay being asked.
  *
- * Half the budget is enough for WARP (~2.4s) plus a divided proxy share, and leaves the
- * walk a real window on every request.
+ * Two thirds, not half: WARP alone costs ~2.4s when it answers, and one residential exit
+ * needs ~2.3s (measured across all six), so half the budget could not fund both. The
+ * walk keeps the remaining third, which is enough to reach a fresh relay when the pool
+ * is what failed - and the pool answering at all is the common case on these gateways.
  */
-const IDENTITY_PHASE_MS = Math.floor(FAILED_WALK_DEADLINE_MS / 2);
+const IDENTITY_PHASE_MS = Math.floor((FAILED_WALK_DEADLINE_MS * 2) / 3);
 
 /**
  * How long the POST-WALK fallbacks may take, measured separately from the walk.
@@ -396,30 +411,33 @@ async function proxyAttempt(
   const exits = pickProxies(PROXY_EXITS_PER_ATTEMPT);
   if (exits.length === 0) return null;
 
-  // ONE clock across the exits, and each exit gets only its FAIR SHARE of it.
+  // ONE clock across the exits, and each exit gets a FAIR SHARE of it - floored at the
+  // time a healthy exit actually needs.
   //
-  // Asking a single exit meant a hung one ate the whole budget and the rest of the
-  // pool was never tried - measured 2026-11-20 18:18: an 8005ms 429 on kilo while
-  // the pool had room. Asking each exit with the full budget would be the opposite
-  // mistake (the sum-of-budgets bug this file keeps re-learning): N exits would
-  // then cost N x budget.
+  // Asking a single exit meant a hung one ate the whole budget and the rest of the pool
+  // was never tried - measured 2026-11-20 18:18: an 8005ms 429 on kilo while the pool
+  // had room. Asking each exit with the full budget would be the opposite mistake (the
+  // sum-of-budgets bug this file keeps re-learning): N exits would then cost N x budget.
   //
-  // Dividing by the exits REMAINING (not by N) is what makes a hung exit cheap: with
-  // three exits and 8s, the first gets 2.7s, so a hang costs 2.7s instead of 8s and
-  // the other two still get asked. Measured 2026-11-20 18:30: an 8851ms failure where
-  // one hung exit consumed the entire pre-walk clock.
+  // A plain division is not enough either, and the live measurement proved it: 4s of
+  // identity budget split three ways is 1.33s per exit, while every healthy residential
+  // exit answers a real kilo turn in ~2.3s (2.10-2.53s across all six). That division
+  // would have timed out the ENTIRE pool and left the lane slower than no pool at all.
+  // So the share is floored at PROXY_MIN_EXIT_MS, and capped by what is genuinely left.
   const deadline = Date.now() + budgetMs;
   const remaining = (): number => Math.max(0, deadline - Date.now());
 
   for (let i = 0; i < exits.length; i++) {
     const proxy = exits[i]!;
+    const left = remaining();
+    if (left <= 0) break;
     const exitsLeft = exits.length - i;
-    const left = Math.max(1, Math.floor(remaining() / exitsLeft));
-    if (remaining() <= 0) break;
+    const share = Math.max(PROXY_MIN_EXIT_MS, Math.floor(left / exitsLeft));
+    const slice = Math.min(left, share);
     // A refusal on ONE exit says nothing about the next one: they are different
     // addresses with their own rows, which is the whole reason the pool exists.
     const proxied = (): Promise<Response> =>
-      fetchWithWalkDeadline(targetUrl, { ...init, proxy } as RequestInit & { proxy: string }, left);
+      fetchWithWalkDeadline(targetUrl, { ...init, proxy } as RequestInit & { proxy: string }, slice);
 
     try {
       const res = await proxied();
