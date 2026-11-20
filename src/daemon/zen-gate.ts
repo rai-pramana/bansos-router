@@ -95,7 +95,18 @@ export function noteZenQuotaExhausted(retryAfterMs?: number, reason?: string): v
   if (marker.freeze) return; // a deliberate freeze wins over automation
   const now = Date.now();
   const fallback = nextUtcMidnight(now);
-  const untilMs = Math.max(now + (retryAfterMs ?? fallback), now + 60_000);
+  // Clamp the upstream's own answer to the refill instant, exactly like the three
+  // park paths do (`markQuotaExhausted`, `restoreZenPark`, `restoreZenParkPerModel`).
+  //
+  // Measured 2026-11-20 on the live marker: `de` was stamped `until` 00:50 UTC and
+  // `fl` 00:41 UTC while the daily counter resets at 00:00 UTC — 41-51 minutes of
+  // real capacity per row, per day, held closed by a header that drifts upward with
+  // repeated hits. The in-memory park was already clamped; the ON-DISK marker was
+  // the fourth path that was not, so every external prober that reads it
+  // (`zen_quota_gate.py check --prefix`) stayed quiet through the best part of the
+  // window. A SHORTER header still wins: that one is genuinely telling us to wait.
+  const asked = retryAfterMs ?? fallback;
+  const untilMs = Math.max(now + Math.min(asked, fallback), now + 60_000);
   const until = Math.ceil(untilMs / 1000);
   // Never shorten an existing window: the upstream window is the truth, and a
   // later retry may carry a slightly different rounding.
@@ -211,7 +222,11 @@ export function noteZenQuotaExhaustedForModel(
   }
   const now = Date.now();
   const fallback = nextUtcMidnight(now);
-  const untilMs = Math.max(now + (retryAfterMs ?? fallback), now + 60_000);
+  // Same clamp as `noteZenQuotaExhausted`: the header drifts past the refill, and
+  // this is the path that actually writes the per-prefix rows every external
+  // prober reads. A shorter header still wins.
+  const asked = retryAfterMs ?? fallback;
+  const untilMs = Math.max(now + Math.min(asked, fallback), now + 60_000);
   const until = Math.ceil(untilMs / 1000);
   const existing = marker.prefixes?.[prefix];
   // Never shorten an existing window: the upstream window is the truth, and a
