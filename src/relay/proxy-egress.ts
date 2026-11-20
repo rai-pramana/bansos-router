@@ -45,6 +45,9 @@
  into the daemon - the reason is burst depth, not reachability.
  */
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 /**
  * Candidate proxy URLs, in priority order.
@@ -61,8 +64,78 @@ function configuredProxies(): string[] {
     .filter((s) => /^https?:\/\//.test(s));
 }
 
+/**
+ * Free proxies, refreshed by a harvest script into a FILE rather than the unit env.
+ *
+ * Separate from BANSOS_PROXY_EGRESS on purpose: the paid list is stable and set once,
+ * while a free list churns every few hours (measured 2026-11-20: of 5 survivors from a
+ * 4-stage audit, 2 were dead two hours later). Editing a systemd unit for that would be
+ * absurd, and a daemon restart to pick up a proxy would drop in-flight requests.
+ *
+ * Re-read when the file's mtime changes, so a refresh lands without a restart.
+ */
+const FREE_FILE_DEFAULT = path.join(os.homedir(), ".bansos", "free-proxies.txt");
+let _freeCache: { mtime: number; list: string[] } = { mtime: 0, list: [] };
+
+/**
+ * Resolved per call, not at import.
+ *
+ * A module-level constant would freeze whatever the environment said when the module was
+ * first loaded, which makes the free tier impossible to isolate in tests and impossible
+ * to retarget without a restart. Cheap either way: the stat below dominates.
+ */
+function freeProxyFile(): string {
+  return process.env.BANSOS_FREE_PROXY_FILE || FREE_FILE_DEFAULT;
+}
+
+function freeProxies(): string[] {
+  const file = freeProxyFile();
+  try {
+    const st = fs.statSync(file);
+    if (st.mtimeMs === _freeCache.mtime) return _freeCache.list;
+    const list = fs
+      .readFileSync(file, "utf8")
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(s))
+      .map((hp) => (hp.startsWith("http") ? hp : `http://${hp}`));
+    _freeCache = { mtime: st.mtimeMs, list };
+    return list;
+  } catch {
+    // No file is the normal state: the lane must work with no free pool at all.
+    _freeCache = { mtime: 0, list: [] };
+    return [];
+  }
+}
+
+/**
+ * The whole pool, paid first.
+ *
+ * ONE list, not two stages. Two pools tried in sequence would be two budgets in
+ * sequence - the sum-of-budgets bug this codebase has fixed four times. Ordered so the
+ * paid exits (stable, 10/10 measured) get asked before the free ones (shallow burst,
+ * ~5 serves then a ~10s recovery), and the fair-share loop in `proxyAttempt` then
+ * divides ONE clock across whatever is available.
+ */
+export function allProxies(): string[] {
+  const paid = configuredProxies();
+  const out = [...paid];
+  for (const f of freeProxies()) if (!out.includes(f)) out.push(f);
+  return out;
+}
+
+/** Is this exit from the free list? Its penalties have a different shape. */
+export function isFreeProxy(url: string): boolean {
+  const paid = configuredProxies();
+  return !paid.includes(url) && freeProxies().includes(url);
+}
+
+export function freeProxyCount(): number {
+  return freeProxies().length;
+}
+
 export function proxyEgressConfigured(): boolean {
-  return configuredProxies().length > 0;
+  return allProxies().length > 0;
 }
 
 /**
@@ -73,6 +146,19 @@ export function proxyEgressConfigured(): boolean {
  * same dead exit on every request.
  */
 const PROXY_PENALTY_MS = 60_000;
+
+/**
+ * How long a FREE proxy rests after a refusal.
+ *
+ * Measured 2026-11-20 on a stable free exit probed every 5s:
+ *   429 429 200 200 200 200 200 000 429 429 200 200      7/12
+ * i.e. 429 -> recover ~10s -> ~5 serves -> spent again. So the paid pool's 60s penalty
+ * would write off a free exit that is about to work, eight ninths of the time. 12s sits
+ * just past the measured recovery, which is what turns a burst budget into usable
+ * capacity. A transport failure still earns the full paid penalty: that exit is broken,
+ * not resting.
+ */
+const FREE_PROXY_PENALTY_MS = 12_000;
 
 /** Consecutive failures before a proxy is dropped from the rotation entirely. */
 const PROXY_MAX_FAILURES = 3;
@@ -96,7 +182,7 @@ function healthOf(url: string): ProxyHealth {
 
 /** Proxies that are configured and not currently penalised. */
 export function liveProxies(now = Date.now()): string[] {
-  return configuredProxies().filter((url) => {
+  return allProxies().filter((url) => {
     const h = healthOf(url);
     return h.failures < PROXY_MAX_FAILURES && h.until <= now;
   });
@@ -120,7 +206,9 @@ export function noteProxyServed(url: string, at = Date.now()): void {
 export function noteProxyFailed(url: string, kind: "refusal" | "transport"): void {
   const h = healthOf(url);
   if (kind === "refusal") {
-    h.until = Date.now() + PROXY_PENALTY_MS;
+    // A free exit recovers in ~10s, a paid one in minutes. Resting it for the paid
+    // duration would bench a working address, which is why these differ.
+    h.until = Date.now() + (isFreeProxy(url) ? FREE_PROXY_PENALTY_MS : PROXY_PENALTY_MS);
     return;
   }
   h.failures += 1;
@@ -140,18 +228,9 @@ export function noteProxyFailed(url: string, kind: "refusal" | "transport"): voi
  * also means a freshly configured pool is walked in list order once.
  */
 export function pickProxy(): string | null {
-  const live = liveProxies();
-  if (!live.length) return null;
-  let best: string | null = null;
-  let bestAt = Number.POSITIVE_INFINITY;
-  for (const url of live) {
-    const at = healthOf(url).lastOkAt;
-    if (at < bestAt) {
-      bestAt = at;
-      best = url;
-    }
-  }
-  return best;
+  // Delegates to pickProxies so there is exactly ONE ordering rule. Two independent
+  // implementations drifted once already (the free tier would have sorted first here).
+  return pickProxies(1)[0] ?? null;
 }
 
 /**
@@ -163,15 +242,19 @@ export function pickProxy(): string | null {
  * where one exit had hung and the pool had room. The docstring promised "a refusal
  * moves to a DIFFERENT exit"; this is what makes that true.
  *
- * Ordering is the same least-recently-served rule, so the spread that turns N exits
- * into N buckets is preserved.
+ * Ordering is PAID-FIRST, then least-recently-served within each tier. Sorting purely
+ * by lastOkAt put the free exits ahead of the paid ones, because a freshly harvested
+ * free proxy has never served and therefore sorts as 0 - the shallow tier would have
+ * taken the slots of the 10/10 tier. Paid-first is also self-balancing: exits that
+ * refused are filtered out by `liveProxies`, so the free tier rises exactly when the
+ * paid pool is spent, which is the only time it adds anything.
  */
 export function pickProxies(limit = 3): string[] {
   const live = liveProxies();
   if (!live.length) return [];
   return live
-    .map((url) => ({ url, at: healthOf(url).lastOkAt }))
-    .sort((a, b) => a.at - b.at)
+    .map((url) => ({ url, at: healthOf(url).lastOkAt, free: isFreeProxy(url) }))
+    .sort((a, b) => (a.free === b.free ? a.at - b.at : a.free ? 1 : -1))
     .slice(0, Math.max(1, limit))
     .map((e) => e.url);
 }
@@ -181,10 +264,10 @@ export function resetProxyEgress(): void {
   _health.clear();
 }
 
-export function proxyHealthSnapshot(): Array<{ url: string; failures: number; until: number }> {
-  return configuredProxies().map((url) => {
+export function proxyHealthSnapshot(): Array<{ url: string; failures: number; until: number; free: boolean }> {
+  return allProxies().map((url) => {
     const h = healthOf(url);
-    return { url, failures: h.failures, until: h.until };
+    return { url, failures: h.failures, until: h.until, free: isFreeProxy(url) };
   });
 }
 
@@ -213,6 +296,9 @@ export async function proxyEgressAvailable(): Promise<boolean> {
 
 export function resetProxyEgressCache(): void {
   _available = null;
+  // The free-tier file cache is environment-derived too, so a test (or a retarget) that
+  // changes BANSOS_FREE_PROXY_FILE must not keep serving the old list.
+  _freeCache = { mtime: 0, list: [] };
 }
 
 async function probe(url: string): Promise<boolean> {

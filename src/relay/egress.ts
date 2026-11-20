@@ -254,11 +254,14 @@ const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
  * How many proxy exits one tail attempt may ask.
  *
  * One exit is not a pool: a single hung exit used to consume the whole budget while the
- * other five were never asked (measured 2026-11-20 18:18, an 8005ms 429 on kilo). Two is
- * the honest number at the tail: each exit needs ~6s to cover its p90, and the request
- * ceiling must still leave room for the answer.
+ * other five were never asked (measured 2026-11-20 18:18, an 8005ms 429 on kilo). Two
+ * was right for a six-exit paid pool where each needs ~6s to cover its p90.
+ *
+ * With the free tier appended the same clock also has to reach those exits, so the
+ * count is raised to 4. The fair-share loop still divides ONE clock - the per-exit floor
+ * guarantees no exit gets an impossible slice, and the tail budget caps the total.
  */
-const PROXY_EXITS_PER_ATTEMPT = 2;
+const PROXY_EXITS_PER_ATTEMPT = 4;
 
 /**
  * The ONE budget for the whole post-walk tail.
@@ -418,7 +421,12 @@ async function proxyAttempt(
   // failure and wrongly strike the exit).
   if (!(budgetMs > 0)) return null;
   if (!(await proxyEgressAvailable())) return null;
-  const exits = pickProxies(PROXY_EXITS_PER_ATTEMPT);
+  // How many exits this attempt can HONESTLY fund. Asking four with only 20s would make
+  // the last one's slice shorter than a healthy exit needs (6s p90 with headroom), and a
+  // truncated attempt is scored as a transport failure - striking an exit that was never
+  // really tried. So the count follows the clock: min(wanted, budget/floorm).
+  const affordable = Math.max(1, Math.floor(budgetMs / PROXY_MIN_EXIT_MS));
+  const exits = pickProxies(Math.min(PROXY_EXITS_PER_ATTEMPT, affordable));
   if (exits.length === 0) return null;
 
   // ONE clock across the exits, and each exit gets a FAIR SHARE of it - floored at the
@@ -2364,7 +2372,11 @@ export async function relayFetch(
     // and leave the pool exactly zero - the same starvation this file has fixed three
     // times elsewhere. So the direct fetch is capped at what is left MINUS the pool's
     // reserve, and the pool always has room for its exits.
-    const proxyReserve = PROXY_EXITS_PER_ATTEMPT * PROXY_MIN_EXIT_MS;
+    //
+    // The reserve is a FLOOR guarantee for the pool, not a cap on what it may ask: two
+    // exits' worth (12s) is reserved so a hanging house IP cannot starve the tail, and
+    // whatever the direct fetch leaves unspent becomes extra exits further down.
+    const proxyReserve = 2 * PROXY_MIN_EXIT_MS;
     const directBudget = (): number => {
       const left = tailLeft();
       if (left <= 0) return 0;

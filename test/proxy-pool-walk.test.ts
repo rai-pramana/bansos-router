@@ -22,11 +22,18 @@ import path from "node:path";
 const egress = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay", "egress.ts"), "utf8");
 const pool = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay", "proxy-egress.ts"), "utf8");
 
-test("proxyAttempt walks more than one exit", () => {
-  assert.match(egress, /const exits = pickProxies\(PROXY_EXITS_PER_ATTEMPT\);/,
-    "the attempt must ask the pool for several exits, not one");
+test("proxyAttempt walks more than one exit, and only as many as it can fund", () => {
+  assert.match(egress, /const affordable = Math\.max\(1, Math\.floor\(budgetMs \/ PROXY_MIN_EXIT_MS\)\);/,
+    "the attempt must derive the exit count from the clock it actually has");
+  assert.match(egress, /const exits = pickProxies\(Math\.min\(PROXY_EXITS_PER_ATTEMPT, affordable\)\);/,
+    "the attempt must ask for several exits, but never more than it can pay for");
   assert.match(egress, /for \(let i = 0; i < exits\.length; i\+\+\) \{\n\s*const proxy = exits\[i\]!;/,
     "a refused or hung exit must move to the NEXT exit");
+  // The regression this guards: asking PROXY_EXITS_PER_ATTEMPT unconditionally makes the
+  // last exit's slice shorter than a healthy exit needs, and a truncated attempt is
+  // scored as a transport failure - striking an exit that was never really tried.
+  assert.ok(!/pickProxies\(PROXY_EXITS_PER_ATTEMPT\)/.test(egress),
+    "the count must follow the budget, not the constant");
 });
 
 test("the exits share ONE clock, floored at what a healthy exit needs", () => {
@@ -95,9 +102,37 @@ test("a refusal penalises the exit and continues", () => {
 test("the pool can be asked for an ordered set of exits", () => {
   assert.match(pool, /export function pickProxies\(limit = 3\): string\[\]/,
     "pickProxies must exist with a bounded default");
-  // least-recently-served ordering, the same rule that spreads load across exits
-  assert.match(pool, /\.sort\(\(a, b\) => a\.at - b\.at\)/,
-    "the exits must keep the least-recently-served ordering");
+  // PAID-FIRST, then least-recently-served within each tier. Sorting purely by lastOkAt
+  // put freshly harvested free exits (lastOkAt = 0, never served) ahead of the paid pool,
+  // so the shallow tier would have taken the slots of the 10/10 one.
+  assert.match(pool, /\.sort\(\(a, b\) => \(a\.free === b\.free \? a\.at - b\.at : a\.free \? 1 : -1\)\)/,
+    "paid exits must be asked before free ones, least-recently-served within each tier");
+  // One ordering rule only: pickProxy must not reimplement the choice.
+  assert.match(pool, /export function pickProxy\(\): string \| null \{\n\s*\/\/[\s\S]*?\n\s*return pickProxies\(1\)\[0\] \?\? null;/,
+    "pickProxy must delegate to pickProxies so the ordering rule cannot drift");
+});
+
+test("the free tier is a file-backed second tier, never the first", () => {
+  // A harvested free list churns hourly (measured: 2 of 5 survivors dead two hours
+  // later), so it lives in a file the daemon re-reads on mtime change - not the unit env,
+  // which would need a restart that drops in-flight requests.
+  assert.match(pool, /BANSOS_FREE_PROXY_FILE/,
+    "the free list must be readable from a configurable file");
+  assert.match(pool, /if \(st\.mtimeMs === _freeCache\.mtime\) return _freeCache\.list;/,
+    "the file must be re-read only when it changes");
+  // Paid entries come first in the merged list, so a free exit can never displace one.
+  assert.match(pool, /const paid = configuredProxies\(\);\n\s*const out = \[\.\.\.paid\];\n\s*for \(const f of freeProxies\(\)\) if \(!out\.includes\(f\)\) out\.push\(f\);/,
+    "the merged pool must put the paid exits first");
+  // A free exit recovers in ~10s, a paid one in minutes: one penalty for both would bench
+  // a working free address eight ninths of the time.
+  assert.match(pool, /const FREE_PROXY_PENALTY_MS = 12_000;/,
+    "the free tier needs its own, shorter penalty");
+  assert.match(pool, /h\.until = Date\.now\(\) \+ \(isFreeProxy\(url\) \? FREE_PROXY_PENALTY_MS : PROXY_PENALTY_MS\);/,
+    "a refusal must rest a free exit for 12s and a paid one for the paid duration");
+  // A transport failure is still a broken exit, free or not.
+  const failBody = pool.slice(pool.indexOf("export function noteProxyFailed"));
+  assert.match(failBody.slice(0, 900), /h\.failures \+= 1;\n\s*h\.until = Date\.now\(\) \+ PROXY_PENALTY_MS;/,
+    "a transport failure must earn the full penalty regardless of tier");
 });
 
 /**

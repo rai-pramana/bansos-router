@@ -38,6 +38,17 @@ import {
 const A = "http://user:pass@10.0.0.1:8080";
 const B = "http://user:pass@10.0.0.2:8080";
 
+/**
+ * Point the free tier at a path that does not exist.
+ *
+ * The free list lives in a real file on the operator's machine (~/.bansos/free-proxies.txt
+ * on this host), so a test that left the default in place would measure whatever happened
+ * to be harvested - passing on a clean CI box and failing on a machine with a live tier.
+ * These tests are about the paid pool's contract, so the free tier is parked here and
+ * exercised separately.
+ */
+process.env.BANSOS_FREE_PROXY_FILE = "/nonexistent/bansos-test-free-proxies.txt";
+
 function setPool(value: string): void {
   process.env.BANSOS_PROXY_EGRESS = value;
   resetProxyEgress();
