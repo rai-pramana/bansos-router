@@ -295,6 +295,7 @@ async function warpAttempt(
   init: RequestInit,
   u: URL,
   model: string | undefined,
+  budgetMs: number = FAILED_WALK_DEADLINE_MS,
 ): Promise<Response | null> {
   if (!(await warpAvailable())) return null;
   const serve = (res: Response): Response => {
@@ -311,7 +312,7 @@ async function warpAttempt(
   // never cut off mid-stream.
   const proxied = (): Promise<Response> =>
     fetchWithWalkDeadline(targetUrl, { ...init, proxy: WARP_PROXY_URL } as RequestInit & { proxy: string },
-      FAILED_WALK_DEADLINE_MS);
+      budgetMs);
 
   try {
     const warpStartedAt = Date.now();
@@ -362,14 +363,19 @@ async function proxyAttempt(
   init: RequestInit,
   u: URL,
   model: string | undefined,
+  budgetMs: number = FAILED_WALK_DEADLINE_MS,
 ): Promise<Response | null> {
+  // A zero/negative budget means the pre-walk clock is spent: ask nobody rather
+  // than fetch with an already-expired signal (which would look like a transport
+  // failure and wrongly strike the exit).
+  if (!(budgetMs > 0)) return null;
   if (!(await proxyEgressAvailable())) return null;
   const proxy = pickProxy();
   if (!proxy) return null;
 
   const proxied = (): Promise<Response> =>
     fetchWithWalkDeadline(targetUrl, { ...init, proxy } as RequestInit & { proxy: string },
-      FAILED_WALK_DEADLINE_MS);
+      budgetMs);
 
   try {
     const res = await proxied();
@@ -1791,10 +1797,26 @@ export async function relayFetch(
   // Safe to put first because it is still only ONE request: if WARP has no room it
   // answers 429 immediately and the fleet walk proceeds exactly as before. Set
   // BANSOS_EGRESS_ORDER=relay-first to restore the fleet-first order.
+  // ONE clock for the pre-walk identities.
+  //
+  // WARP and the proxy pool each carried their own FAILED_WALK_DEADLINE_MS and run
+  // back to back, so a doomed request paid 8s + 8s BEFORE the walk even started.
+  // Measured 2026-11-20, right after the pool went in: kilo failures of 14519,
+  // 15000, 15119, 16906ms on a row that used to fail in ~0.4s once its bucket was
+  // spent. Two budgets that run in sequence are one budget of their sum - the same
+  // mistake the walk clock was introduced to fix (19247/21500/19806ms on 2026-11-19).
+  //
+  // WARP goes first (cheapest, spends no Vercel FOT) and the pool gets what is left.
+  // The walk keeps its OWN full budget afterwards: asking a proxy exit is a different
+  // job from walking a relay family, and starving the walk is what produced the
+  // "0.4s 429 while a WARP IP was fresh" class of failures.
+  const identityDeadline = Date.now() + FAILED_WALK_DEADLINE_MS;
+  const identityBudget = (): number => Math.max(0, identityDeadline - Date.now());
+
   let warpTried = false;
   if (IP_BUCKET_TARGETS.has(u.origin) && egressOrder() === "warp-first") {
     warpTried = true;
-    const viaWarp = await warpAttempt(targetUrl, init, u, model);
+    const viaWarp = await warpAttempt(targetUrl, init, u, model, identityBudget());
     if (viaWarp) return viaWarp;
   }
 
@@ -1807,8 +1829,8 @@ export async function relayFetch(
   //
   // Kept separate and gated only on the origin, because the pool is the fallback for
   // exactly the case where WARP is unavailable or spent.
-  if (IP_BUCKET_TARGETS.has(u.origin)) {
-    const viaProxy = await proxyAttempt(targetUrl, init, u, model);
+  if (IP_BUCKET_TARGETS.has(u.origin) && identityBudget() > 0) {
+    const viaProxy = await proxyAttempt(targetUrl, init, u, model, identityBudget());
     if (viaProxy) return viaProxy;
   }
 
