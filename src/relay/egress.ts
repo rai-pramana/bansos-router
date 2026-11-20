@@ -261,13 +261,16 @@ const FAILED_WALK_DEADLINE_MS = envMs("BANSOS_WALK_DEADLINE_MS", 8_000);
 const PROXY_EXITS_PER_ATTEMPT = 2;
 
 /**
- * The tail budget for the residential pool.
+ * The ONE budget for the whole post-walk tail.
  *
- * Separate from FALLBACK_BUDGET_MS because the pool's exits are slow: p50 4.08s, p90
- * 5.13s for a real kilo turn (measured 2026-11-20 across all six exits). One exit plus
- * one retry has to fit, and the request ceiling still bounds the whole thing.
+ * The house-IP direct fetch and the residential pool run in sequence, and two budgets
+ * in sequence are one budget of their sum - the lesson this file has learned four times.
+ * Left separate they would let a doomed request pay 20s + 12s AFTER an 8s walk.
+ *
+ * 20s funds the house IP (~1.8s, so 20s is generous but that budget was already the
+ * documented one) plus two 6s pool exits with room to spare.
  */
-const PROXY_TAIL_BUDGET_MS = 12_000;
+const TAIL_BUDGET_MS = envMs("BANSOS_TAIL_BUDGET_MS", 20_000);
 
 /**
  * The least time an exit may be given, whatever the division says.
@@ -2307,7 +2310,28 @@ export async function relayFetch(
   // `refusal` says nothing about a quota, so paying a direct round-trip would be
   // guesswork. The WARP fallback is reached on ANY failure on a per-IP gateway,
   // because the walk can also die from transport errors while every quota is fine.
-  if (quotaHit) {
+  //
+  // That last sentence was the DOCUMENTED intent and not what the code did: the whole
+  // block below used to sit inside `if (quotaHit)`, and `quotaHit` requires a penalty
+  // longer than PENALTY_MS (5 min). A per-IP gateway parks its row for ~5 SECONDS
+  // (IP_BUCKET_TARGETS), so quotaHit stayed false and neither the house IP nor the pool
+  // was EVER asked on kilo. Measured 2026-11-20 19:2x: 56 requests, zero proxy log
+  // lines, while the pool sat configured and healthy. The tail is now reached on any
+  // failure for a per-IP gateway, which is what the comment always promised.
+  const tailWorthAsking = quotaHit || IP_BUCKET_TARGETS.has(u.origin);
+  if (tailWorthAsking) {
+    // ONE clock for the whole tail.
+    //
+    // The house-IP direct fetch and the pool are two budgets in SEQUENCE, and two
+    // budgets in sequence are one budget of their sum - the lesson this file has now
+    // learned four times (walk clock, identity phase, first candidate, and here). Left
+    // separate they would let a doomed request pay 20s + 12s AFTER an 8s walk.
+    //
+    // So the tail gets TAIL_BUDGET_MS once, the direct fetch takes what a house IP
+    // actually needs from it, and the pool gets the remainder. A request that fails
+    // everywhere still costs one bounded tail, not two.
+    const tailDeadline = Date.now() + TAIL_BUDGET_MS;
+    const tailLeft = (): number => Math.max(0, tailDeadline - Date.now());
     try {
       // The fallback gets its OWN budget, not what is left of the walk.
       //
@@ -2324,7 +2348,7 @@ export async function relayFetch(
         JSON.stringify({ error: { message: "request ceiling reached", type: "timeout_error" } }),
         { status: 504, headers: { "content-type": "application/json" } },
       );
-      const direct = await fetchBounded(targetUrl, init, FALLBACK_BUDGET_MS);
+      const direct = await fetchBounded(targetUrl, init, Math.min(FALLBACK_BUDGET_MS, tailLeft() || FALLBACK_BUDGET_MS));
       if (direct.status !== 429) {
         // The house IP served while the fleet refused: the strongest possible
         // per-IP evidence, and the WARP rotator needs it. Without this stamp the
@@ -2349,8 +2373,8 @@ export async function relayFetch(
     //
     // Its own budget, for the same reason the house-IP fallback has one: spending the
     // walk's remainder would give it zero after a spent walk.
-    if (IP_BUCKET_TARGETS.has(u.origin) && !pastCeiling()) {
-      const viaProxy = await proxyAttempt(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS);
+    if (IP_BUCKET_TARGETS.has(u.origin) && !pastCeiling() && tailLeft() > 0) {
+      const viaProxy = await proxyAttempt(targetUrl, init, u, model, tailLeft());
       if (viaProxy) return viaProxy;
     }
   }

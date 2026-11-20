@@ -39,8 +39,26 @@ test("the pool is NOT a pre-walk identity", () => {
 test("the tail pool refuses an expired budget instead of striking the exit", () => {
   assert.match(src, /if \(!\(budgetMs > 0\)\) return null;/,
     "proxyAttempt must refuse an expired budget instead of fetching and striking the exit");
-  assert.match(src, /proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/,
-    "the tail must hand the pool its OWN budget, not the walk remainder");
+  // ONE clock for the whole tail: the house IP and the pool are two budgets in
+  // sequence, and two budgets in sequence are one budget of their sum.
+  assert.match(src, /const tailDeadline = Date\.now\(\) \+ TAIL_BUDGET_MS;/,
+    "the tail must have its own single deadline");
+  assert.match(src, /const tailLeft = \(\): number => Math\.max\(0, tailDeadline - Date\.now\(\)\);/,
+    "the tail remainder must be derived from that one deadline");
+  assert.match(src, /proxyAttempt\(targetUrl, init, u, model, tailLeft\(\)\)/,
+    "the pool must draw the tail remainder, not a second budget");
+  assert.ok(!/proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/.test(src),
+    "a second tail budget would let a doomed request pay 20s + 12s after the walk");
+  assert.match(src, /fetchBounded\(targetUrl, init, Math\.min\(FALLBACK_BUDGET_MS, tailLeft\(\) \|\| FALLBACK_BUDGET_MS\)\)/,
+    "the house-IP fetch must also respect the tail clock");
+});
+
+test("the tail is reachable on a per-IP gateway, not only on a long quota", () => {
+  // quotaHit requires a penalty longer than 5 min, but a per-IP gateway parks its row
+  // for ~5 SECONDS - so gating the tail on quotaHit alone meant the house IP and the
+  // pool were never asked on kilo (measured: 56 requests, zero proxy lines).
+  assert.match(src, /const tailWorthAsking = quotaHit \|\| IP_BUCKET_TARGETS\.has\(u\.origin\);/,
+    "a per-IP gateway must reach the tail on any failure");
 });
 
 /**

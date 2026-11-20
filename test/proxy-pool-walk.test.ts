@@ -69,13 +69,13 @@ test("the pool is a TAIL fallback, not a pre-walk identity", () => {
   assert.match(phase, /warpAttempt/,
     "WARP is the only pre-walk identity: cheap (~2.4s) and no Vercel FOT");
 
-  // And it must be reachable at the tail, on its own budget, so a spent walk still
-  // leaves the pool a chance to answer.
+  // And it must be reachable at the tail, on the tail's own clock, so a spent walk
+  // still leaves the pool a chance to answer.
   const tail = egress.slice(egress.indexOf("LAST resort on a per-IP gateway"));
-  assert.match(tail, /proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/,
-    "the tail must give the pool its OWN budget, not the walk remainder");
-  assert.match(egress, /const PROXY_TAIL_BUDGET_MS = 12_000;/,
-    "the tail budget must fund an exit's p90 plus a retry");
+  assert.match(tail, /proxyAttempt\(targetUrl, init, u, model, tailLeft\(\)\)/,
+    "the tail must give the pool the tail remainder, not the walk's");
+  assert.match(egress, /const TAIL_BUDGET_MS = envMs\("BANSOS_TAIL_BUDGET_MS", 20_000\);/,
+    "the tail budget must fund a house-IP turn plus two 6s exits");
   assert.ok(!/proxyAttempt\(targetUrl, init, u, model, identityBudget\(\)\)/.test(egress),
     "the pool must never draw on the identity clock again");
 });

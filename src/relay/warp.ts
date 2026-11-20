@@ -13,6 +13,12 @@
  *     (104.28.215.130 -> 104.28.247.131), and the new IP started with its own kilo
  *     quota while the house IP was still 429.
  *
+ * Corrected 2026-11-20: this tunnel is in PROXY mode and carries a real IPv6 /64 that
+ * rotates on EVERY registration (5/5 distinct, measured), while the IPv4 above is the
+ * part that stays put. Both families are read now - see `WarpEgress` - but the
+ * capacity verdict is unchanged, because kilo publishes no AAAA records and zen's
+ * bucket is global.
+ *
  * So rotating WARP registration is a real capacity lever for a per-IP gateway.
  * It is deliberately NOT wired to zen: zen's free pool is global across every host
  * and IP (measured: 5 different hosts, retry-after 74168-74173s, all pointing at
@@ -78,30 +84,129 @@ export function resetWarpCache(): void {
 
 async function probeProxy(): Promise<boolean> {
   // A CONNECT to the proxy port is enough: it answers before any TLS happens.
-  try {
-    const res = await fetch("https://api.ipify.org", {
-      proxy: WARP_PROXY_URL,
-      signal: AbortSignal.timeout(8_000),
-    } as RequestInit & { proxy: string });
-    await res.text().catch(() => "");
-    return res.ok;
-  } catch {
-    return false;
-  }
+  //
+  // Probed through the family-aware reader rather than one fixed host, because a
+  // tunnel that only carries IPv6 answers `api.ipify.org` (A records only) with
+  // nothing and used to be reported as "WARP unavailable" while it was up.
+  const id = await warpEgressIdentity();
+  return id.v4 !== null || id.v6 !== null;
 }
 
-/** The egress IP the WARP proxy presents right now, or null. */
+/**
+ * A WARP egress identity, per address family.
+ *
+ * `v4` is the full IPv4 the tunnel presents. `v6` is the first four hextets of the
+ * IPv6 address - the /64 block - not the full address.
+ *
+ * Measured 2026-11-20 on this host (WARP in proxy mode, `warp-cli settings` ->
+ * `Mode: WarpProxy on port 40000`):
+ *
+ *   api.ipify.org   -> 104.28.215.130           (AAAA = 0, so IPv4 only)
+ *   api64.ipify.org -> 2a09:bac5:d663:2e1e::498:50
+ *   registration delete + new, 5 times -> 5/5 DISTINCT /64 blocks, IPv4 unchanged
+ *
+ * So this tunnel has a real, rotatable /64 that the old IPv4-only probe could not
+ * see at all. It reported "SAME ip" after a rotation that had in fact changed the
+ * address the upstream sees - which is how this host came to believe Cloudflare
+ * hands out "only ~4 addresses and rotation mostly returns the old one".
+ *
+ * That belief was a measurement artifact, but the /64 is still NOT a universal
+ * capacity lever, and this module must not pretend otherwise:
+ *
+ *   - `api.kilo.ai` publishes NO AAAA records at all. A dual-stack client reaching
+ *     it goes over IPv4, where WARP really does present a small shared CGNAT set.
+ *     Verified: 4 rotations gave 4 distinct /64s while IPv4 stayed 104.28.215.130,
+ *     and kilo's answer tracked the IPv4.
+ *   - zen's free bucket is global across every host and IP, so a fresh /64 answered
+ *     `429 Free usage limit reached` immediately.
+ *
+ * Both addresses are therefore reported, but rotation still judges success on the
+ * IPv4-preferring key (`identityKey`). Reporting "rotated" when only the /64 moved
+ * would be a FALSE POSITIVE for every IPv4-only upstream: the caller would believe
+ * it holds a fresh bucket while it does not. The /64 is surfaced so the log can say
+ * which of the two actually moved, which is the part that was missing.
+ */
+export type WarpEgress = { v4: string | null; v6: string | null };
+
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const IPV6_RE = /^[0-9a-f:]+$/i;
+const EGRESS_V4_URL = "https://api.ipify.org";
+const EGRESS_V6_URL = "https://api64.ipify.org";
+
+/**
+ * The /64 an IPv6 address belongs to, or null.
+ *
+ * The interface address inside the block moves on every registration too, so the
+ * full address is not a stable identity - the block is, and the block is what a
+ * dual-stack upstream meters. Compressed (`::`) forms are handled: anything before
+ * the `::` is the high-order prefix, and an address that STARTS with `::` has an
+ * all-zero /64.
+ */
+function v6Block(addr: string): string | null {
+  const a = addr.trim().toLowerCase();
+  if (!a.includes(":") || !IPV6_RE.test(a)) return null;
+  if (a.startsWith("::")) return "0:0:0:0";
+  const head = a.split("::")[0] ?? "";
+  const parts = head.split(":").filter(Boolean);
+  if (parts.length < 4) return null;
+  return parts.slice(0, 4).join(":");
+}
+
+/**
+ * Read both egress families at once.
+ *
+ * The two lookups run CONCURRENTLY: measured 2026-11-20, IPv4 answered in 509ms and
+ * the /64 lookup in 1014ms, and running them in parallel cost 933ms against 1523ms
+ * serial. Rotation polls this in a loop, so serial would have added ~0.6s to every
+ * poll iteration for no benefit.
+ *
+ * Each family fails independently. A tunnel that carries only IPv6 still yields a
+ * usable identity, and a flaky IPv4 lookup no longer erases the /64 evidence.
+ */
+export async function warpEgressIdentity(): Promise<WarpEgress> {
+  const read = async (url: string): Promise<string | null> => {
+    try {
+      const res = await fetch(url, {
+        proxy: WARP_PROXY_URL,
+        signal: AbortSignal.timeout(10_000),
+      } as RequestInit & { proxy: string });
+      const text = (await res.text().catch(() => "")).trim();
+      return res.ok && text ? text : null;
+    } catch {
+      return null;
+    }
+  };
+  const [v4raw, v6raw] = await Promise.all([read(EGRESS_V4_URL), read(EGRESS_V6_URL)]);
+  return {
+    v4: v4raw && IPV4_RE.test(v4raw) ? v4raw : null,
+    // api64 answers with an IPv4 address when the tunnel carries no IPv6 at all;
+    // v6Block() rejects that, so the family is decided by the shape, not the host.
+    v6: v6raw ? v6Block(v6raw) : null,
+  };
+}
+
+/**
+ * The identity key a rotation is judged on.
+ *
+ * IPv4 first, because every upstream this host actually meters against is IPv4-only
+ * or global. See the `WarpEgress` note: a /64-only change must not read as a fresh
+ * bucket.
+ */
+export function identityKey(id: WarpEgress): string | null {
+  return id.v4 ?? id.v6;
+}
+
+/** `v4 104.28.215.130 /64 2a09:bac5:d663:2e1e`, for logs. */
+function fmtEgress(id: WarpEgress): string {
+  const parts: string[] = [];
+  if (id.v4) parts.push(`v4 ${id.v4}`);
+  if (id.v6) parts.push(`/64 ${id.v6}`);
+  return parts.length ? parts.join(" ") : "no address";
+}
+
+/** The egress identity the WARP proxy presents right now, IPv4 preferred, or null. */
 export async function warpEgressIp(): Promise<string | null> {
-  try {
-    const res = await fetch("https://api.ipify.org", {
-      proxy: WARP_PROXY_URL,
-      signal: AbortSignal.timeout(10_000),
-    } as RequestInit & { proxy: string });
-    const ip = (await res.text()).trim();
-    return /^\d+\.\d+\.\d+\.\d+$/.test(ip) ? ip : null;
-  } catch {
-    return null;
-  }
+  return identityKey(await warpEgressIdentity());
 }
 
 /**
@@ -126,17 +231,25 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
 
   // Record the old address: a "rotation" that hands back the SAME IP is not a
   // rotation, and reporting success would hide that the caller still has no room.
-  // Measured 2026-11-19: disconnect/connect keeps the IP, and occasionally a fresh
-  // registration lands on the same one.
-  const before = await warpEgressIp();
+  //
+  // Both families are read, and the verdict is decided on the IPv4-preferring key
+  // (`identityKey`). Measured 2026-11-20: this tunnel changes its /64 on EVERY
+  // registration while the IPv4 frequently stays put, so a /64-only change is real
+  // but unusable to every IPv4-only upstream this host meters against. Judging on the
+  // key keeps the verdict honest for those; the /64 is still logged, because which of
+  // the two moved is exactly the detail whose absence produced the old wrong
+  // conclusion that "rotation mostly returns the old address".
+  const before = await warpEgressIdentity();
+  const beforeKey = identityKey(before);
+  const beforeDesc = fmtEgress(before);
 
   const removed = await run(["registration", "delete"], 30_000);
   if (!removed) {
-    rotationLog(`registration delete failed (was ${before ?? "unknown"})`);
+    rotationLog(`registration delete failed (was ${beforeDesc})`);
     return { ok: false, ms: Date.now() - t0 };
   }
   if (!(await run(["registration", "new"], 60_000))) {
-    rotationLog(`registration new failed (was ${before ?? "unknown"})`);
+    rotationLog(`registration new failed (was ${beforeDesc})`);
     return { ok: false, ms: Date.now() - t0 };
   }
   await run(["connect"], 30_000);
@@ -176,14 +289,28 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
   const POLL_BUDGET_MS = 30_000;
   const pollUntil = Date.now() + POLL_BUDGET_MS;
   let sawNoAddress = false;
+  // The last identity observed, so a /64-only move can be reported as such instead
+  // of vanishing into a "SAME ip" verdict.
+  let lastSeen: WarpEgress = { v4: null, v6: null };
   while (Date.now() < pollUntil) {
-    const ip = await warpEgressIp();
-    if (!ip) {
+    const now = await warpEgressIdentity();
+    const key = identityKey(now);
+    if (now.v4) lastSeen = now;
+    else if (now.v6) lastSeen = { v4: lastSeen.v4, v6: now.v6 };
+    if (!key) {
       sawNoAddress = true;
-    } else if (!before || ip !== before) {
+    } else if (!beforeKey || key !== beforeKey) {
       resetWarpCache();
-      rotationLog(`rotated ${before ?? "?"} -> ${ip} in ${Date.now() - t0}ms`);
-      return { ok: true, ip, ms: Date.now() - t0 };
+      rotationLog(
+        `rotated ${beforeDesc} -> ${fmtEgress(now)} in ${Date.now() - t0}ms` +
+          // Say so explicitly when the /64 moved but the IPv4 did not: this is the
+          // case that used to be reported as a plain success, and it is NOT a fresh
+          // bucket for an IPv4-only upstream.
+          (beforeKey === before.v4 && key === now.v4 && before.v6 !== now.v6
+            ? ` (ipv4 unchanged, /64 ${before.v6 ?? "?"} -> ${now.v6 ?? "?"})`
+            : ""),
+      );
+      return { ok: true, ip: key, ms: Date.now() - t0 };
     }
     // Same address so far (or no answer yet): wait a moment, never past the budget.
     const left = pollUntil - Date.now();
@@ -197,14 +324,21 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
   // address" need different responses - the first is a WARP problem, the second is a
   // small Cloudflare address pool - and collapsing them into one message is how the
   // 6s-vs-12s bug above stayed hidden.
+  //
+  // The /64 is included when it DID move, because that combination ("IPv4 same, /64
+  // new") is not a dry pool: the registration succeeded and only the family this
+  // host cannot use advanced. Reporting it as a plain "SAME ip" is what made this
+  // host believe rotation was broken when it was working exactly as designed.
+  const moved64 = before.v6 !== lastSeen.v6 && lastSeen.v6 !== null;
   rotationLog(
     sawNoAddress
-      ? `tunnel never answered within ${POLL_BUDGET_MS}ms (was ${before ?? "?"})`
-      : before
-        ? `rotation produced the SAME ip ${before} - bucket unchanged`
+      ? `tunnel never answered within ${POLL_BUDGET_MS}ms (was ${beforeDesc})`
+      : beforeKey
+        ? `rotation produced the SAME ipv4 ${beforeKey} - bucket unchanged` +
+          (moved64 ? ` (/64 did move ${before.v6 ?? "?"} -> ${lastSeen.v6})` : "")
         : "rotation never produced an egress ip",
   );
-  return { ok: false, ip: before ?? undefined, ms: Date.now() - t0 };
+  return { ok: false, ip: beforeKey ?? undefined, ms: Date.now() - t0 };
 }
 
 /**
@@ -213,10 +347,16 @@ export async function rotateWarpIdentity(): Promise<{ ok: boolean; ip?: string; 
  * (an IP carries ~7M tokens) while keeping a 429 storm from hammering the client.
  *
  * But the cooldown is not the real limit here. Measured 2026-11-19: three consecutive
- * registrations on this host handed back only THREE distinct addresses
+ * registrations on this host handed back only THREE distinct IPv4 addresses
  * (104.28.215.129, .130, .247.129) - and a fourth returned to a previous one. Cloudflare
- * draws from a small per-region pool, so "rotate" often means "come back to the same
- * address", which cannot help a per-IP bucket.
+ * draws from a small per-region pool for IPv4, so "rotate" often means "come back to the
+ * same IPv4", which cannot help an IPv4-keyed bucket.
+ *
+ * Corrected 2026-11-20: that small pool is an IPv4-only fact. The same registrations
+ * produced a DISTINCT IPv6 /64 every time (5/5 measured), which the old IPv4-only probe
+ * could not see. The pool is not dry - but the /64 is unusable against the upstreams
+ * this host meters (kilo publishes no AAAA; zen's bucket is global), so for capacity
+ * purposes the IPv4 verdict above is the one that still binds.
  *
  * That is why the rotation refuses a same-IP result (see `rotateWarpIdentity`) and logs
  * the pool-wide verdict: when the pool is dry, rotation is not the answer and waiting
