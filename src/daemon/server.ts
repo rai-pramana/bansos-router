@@ -2023,7 +2023,12 @@ async function tryZenStage(
     // A 400/404 is the stage saying "not this id" - a property of its routing
     // table, not a quota. Remember it so the next request does not buy the same
     // answer again. A 429/402 is a bucket and must keep being re-checked.
-    if (res.status === 400 || res.status === 404) stage.noteRefused(model.id);
+    //
+    // Keyed by the BARE wire id, not the caller's label: a caller dials
+    // `zen-stage/<id>` and `model.id` echoes that label back, while the stage's
+    // catalogue speaks bare ids. Recording the label made the memo miss forever —
+    // measured 2026-11-21, the refused id kept costing 2.2-3.7s per request.
+    if (res.status === 400 || res.status === 404) stage.noteRefused(model.upstreamId ?? model.id);
     log.warn("zen stage rejected", {
       model: model.id,
       upstream: stage.upstream.id,
