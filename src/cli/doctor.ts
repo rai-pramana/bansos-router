@@ -308,7 +308,10 @@ export async function laneReport(base: string): Promise<number> {
   } else {
     console.log(`· parks       ${rows.length} (kind "quota" = daily row, will refill)`);
     for (const p of rows.slice(0, 12)) {
-      const why = p.message ? p.message.replace(/\s+/g, " ").slice(0, 58) : p.kind;
+      // Short enough for one terminal line, and never cut mid-word: the reason is the
+      // whole point of the line, so a truncated "...pro" reads as a bug.
+      const flat = (p.message ?? p.kind).replace(/\s+/g, " ").trim();
+      const why = flat.length > 58 ? `${flat.slice(0, 57).replace(/[\s,;:.-]+$/, "")}…` : flat;
       console.log(`    ${p.model.padEnd(40)} ${humanMs(p.remainingMs).padStart(6)} left (until ${clockOf(p.until)})  ${why}`);
     }
     if (rows.length > 12) console.log(`    ... and ${rows.length - 12} more`);
@@ -320,12 +323,20 @@ export async function laneReport(base: string): Promise<number> {
   if (list.length === 0) {
     console.log(`· traffic     no events recorded yet`);
     const verdict = usable === 0 ? "DOWN" : "HEALTHY";
-    console.log(`\nverdict       ${verdict}${usable === 0 ? " - every model is parked" : ""}`);
+    console.log(`\nverdict       ${verdict}${usable === 0 ? " - every published model is parked" : ""}`);
     return usable === 0 ? 1 : 0;
   }
 
+  const parkedSet = new Set(rows.map((p) => p.model));
+  // A refusal on a PARKED model is not a failure of the lane - it is the park doing its
+  // job. Counting it would leave this report permanently DEGRADED for as long as any
+  // daily row is spent, which is the normal state of a free tier most days, and an
+  // alarm that never clears is an alarm nobody reads.
+  const isExpected = (e: EventRow): boolean => Boolean(e.model && parkedSet.has(e.model));
+
   const bySource = new Map<string, { ok: number; fail: number; ms: number[] }>();
   for (const e of list) {
+    if (e.status !== "ok" && isExpected(e)) continue; // the park, not the egress
     const key = laneSource(e);
     const bucket = bySource.get(key) ?? { ok: 0, fail: 0, ms: [] };
     if (e.status === "ok") {
@@ -337,9 +348,12 @@ export async function laneReport(base: string): Promise<number> {
     bySource.set(key, bucket);
   }
   const okTotal = list.filter((e) => e.status === "ok").length;
-  const failTotal = list.length - okTotal;
-  const rate = (failTotal / list.length) * 100;
-  console.log(`· traffic     ${list.length} recent: ${okTotal} ok, ${failTotal} failed (${rate.toFixed(0)}%)`);
+  const realFailures = list.filter((e) => e.status !== "ok" && !isExpected(e));
+  const expected = list.length - okTotal - realFailures.length;
+  const failTotal = realFailures.length;
+  const rate = list.length > 0 ? (failTotal / list.length) * 100 : 0;
+  const expectedNote = expected > 0 ? ` (+${expected} expected, parked model)` : "";
+  console.log(`· traffic     ${list.length} recent: ${okTotal} ok, ${failTotal} failed (${rate.toFixed(0)}%)${expectedNote}`);
   for (const [name, b] of [...bySource.entries()].sort((a, c) => c[1].ok + c[1].fail - (a[1].ok + a[1].fail))) {
     b.ms.sort((x, y) => x - y);
     const timing = b.ms.length > 0 ? `p50 ${humanMs(percentile(b.ms, 0.5))} p95 ${humanMs(percentile(b.ms, 0.95))}` : "-";
@@ -347,28 +361,32 @@ export async function laneReport(base: string): Promise<number> {
   }
 
   // The worst failures, newest first: the operator needs the last thing that broke, not
-  // the average of everything.
-  const failures = list.filter((e) => e.status !== "ok").slice(-5).reverse();
+  // the average of everything. Refusals on a parked model are excluded - they are the
+  // park working, already summarised above.
+  const failures = realFailures.slice(-5).reverse();
   if (failures.length > 0) {
-    console.log(`· failures    last ${failures.length}`);
+    console.log(`· failures    last ${failures.length} (excluding parked models)`);
     for (const f of failures) {
       const when = f.timestamp ? clockOf(new Date(f.timestamp).toISOString()) : "--:--";
       console.log(`    ${when} ${(f.model ?? "?").padEnd(38)} ${humanMs(f.durationMs ?? 0).padStart(6)} via ${laneSource(f)}`);
     }
   }
 
-  // Verdict. A parked row is normal on a free tier and must not read as DOWN.
+  // Verdict. A parked row is normal on a free tier and must not read as DOWN or as a
+  // failure: the rate above already excludes refusals that the park explains.
   let verdict: string;
   let code = 0;
   if (usable === 0) {
     verdict = "DOWN - every published model is parked";
     code = 1;
   } else if (rate >= 50) {
-    verdict = "DEGRADED - most recent requests failed";
-  } else if (rate >= 10 || rows.length > 0) {
-    verdict = `DEGRADED - ${rows.length} parked, ${rate.toFixed(0)}% failed`;
+    verdict = `DEGRADED - ${rate.toFixed(0)}% of recent requests failed`;
+  } else if (rate >= 10) {
+    verdict = `DEGRADED - ${rate.toFixed(0)}% failed`;
   } else {
-    verdict = "HEALTHY";
+    verdict = rows.length > 0
+      ? `HEALTHY - serving, ${rows.length} model${rows.length === 1 ? "" : "s"} parked until the refill`
+      : "HEALTHY";
   }
   console.log(`\nverdict       ${verdict}`);
   return code;
