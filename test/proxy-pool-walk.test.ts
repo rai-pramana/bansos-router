@@ -21,6 +21,7 @@ import path from "node:path";
 
 const egress = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay", "egress.ts"), "utf8");
 const pool = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay", "proxy-egress.ts"), "utf8");
+const server = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "daemon", "server.ts"), "utf8");
 
 test("proxyAttempt walks more than one exit, and only as many as it can fund", () => {
   // The count follows the clock, and the clock each exit needs depends on its TIER:
@@ -220,4 +221,35 @@ test("a mid-request WARP failure invalidates the cached positive verdict", () =>
   // The symbol has to be imported, or the call is a runtime error.
   assert.match(egress, /resetWarpCache,\n\s*rotateWarpInBackground,/,
     "resetWarpCache must be imported from warp.js");
+});
+
+/**
+ * A 200 with a null answer is not an answer.
+ *
+ * Kilo's reasoning models spend the token budget on `reasoning` FIRST, so a
+ * generous `max_tokens` can come back with the whole budget consumed and
+ * `content: null`. The rescue that lifts the reasoning into `content` only ran
+ * when content was a STRING of length 0, so `null` skipped it and the caller got
+ * an empty 200.
+ *
+ * Measured 2026-11-21, baidu/ernie-5.5-flash-preview:free via the daemon:
+ *   max_tokens 1000 -> completion 1000, reasoning 1001, content null  -> EMPTY
+ *   max_tokens 2000 -> completion 2000, reasoning 2002, content null  -> EMPTY
+ *   max_tokens  500 -> completion  500, reasoning  278, content 1112 chars -> ok
+ * The answer was in `message.reasoning` every time.
+ */
+test("the non-stream rescue fires on null content, not just empty string", () => {
+  const guard = server.slice(
+    server.indexOf("const noAnswer ="),
+    server.indexOf("usage = extractUsage(json);"),
+  );
+  assert.ok(guard.length > 0, "the rescue guard must exist in the non-stream path");
+  // A null (or absent) content is the shape that matters: typeof null is "object".
+  assert.match(guard, /typeof msg\?\.content !== "string"/,
+    "a null/absent content must count as 'no answer', not just an empty string");
+  assert.match(guard, /msg\.content\.length === 0/,
+    "an empty string must still count as 'no answer'");
+  // A real tool call IS an answer and must not be overwritten with reasoning.
+  assert.match(guard, /!msg\?\.tool_calls\?\.length/,
+    "a tool call is an answer and must never be replaced by reasoning text");
 });

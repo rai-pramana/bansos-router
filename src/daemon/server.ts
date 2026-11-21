@@ -3142,8 +3142,25 @@ async function handleChat(
     let usage: TokenUsage | null = null;
     try {
       const json = JSON.parse(text);
+      // The answer can arrive with NO `content` at all.
+      //
+      // The rescue below only ran when `content` was a STRING of length 0. Kilo
+      // (and other gateways) send `content: null` when the token budget was spent
+      // on reasoning, so the guard skipped the rescue and the caller received a
+      // reply with a null answer — a 200 that says nothing.
+      //
+      // Measured 2026-11-21 on `baidu/ernie-5.5-flash-preview:free`, which always
+      // spends its budget on reasoning first:
+      //   max_tokens 200  -> completion 200  reasoning 202  content "" -> EMPTY
+      //   max_tokens 1000 -> completion 1000 reasoning 1001 content null -> EMPTY
+      //   max_tokens 2000 -> completion 2000 reasoning 2002 content null -> EMPTY
+      //   max_tokens 500  -> completion 500  reasoning 278  content 1112 chars -> ok
+      // The whole answer sat in `message.reasoning` the entire time.
       const msg = json?.choices?.[0]?.message;
-      if (msg && typeof msg.content === "string" && msg.content.length === 0 && !msg.tool_calls?.length) {
+      const noAnswer =
+        !msg?.tool_calls?.length &&
+        (typeof msg?.content !== "string" || msg.content.length === 0);
+      if (msg && noAnswer) {
         const rt = extractReasoningText(msg);
         if (rt) {
           // patch only the message object, passing every other field through byte-exact
