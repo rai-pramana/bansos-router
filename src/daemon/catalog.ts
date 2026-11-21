@@ -15,6 +15,12 @@ const DEFAULT_COOLDOWN_MS = 60_000;
 // reports retry-after 3 512 942s). Those take the quota path instead, where the window
 // is clamped to the next UTC refill.
 const MAX_RATE_LIMIT_COOLDOWN_MS = 24 * 60 * 60_000;
+// How long a parked model stays closed before ONE request is let through as a probe.
+// Env-tunable so the half-open path can be exercised end-to-end without waiting 30 min.
+const PARK_PROBE_INTERVAL_MS = (() => {
+  const raw = Number(process.env.BANSOS_PARK_PROBE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 30 * 60_000;
+})();
 // A 429 the FLEET DID NOT UNANIMOUSLY ANSWER is about the addresses this request
 // happened to try, not about the model. On a per-egress-address limiter (kilo,
 // llm7, beat) the next request would land on a different address with its own
@@ -82,6 +88,19 @@ export class RuntimeCatalog {
   // Why a model is parked, so a repeated request to it can repeat the upstream's
   // own rejection (message + status) instead of paying for the same round trip.
   private readonly parkReason = new Map<string, { status: number; message: string }>();
+  // When each parked model was last let through as a PROBE.
+  //
+  // A park is a prediction, never a fact: it comes from a Retry-After header that may
+  // drift, a window the provider may lift early, or our own burst timing. Every request
+  // to a parked model used to be answered with a synthetic 429 without asking the
+  // upstream again, so a model that had RECOVERED stayed hidden until the deadline — up
+  // to a day now that a yearly budget parks until the next UTC refill. Zen quota parks
+  // have an escape hatch (the on-disk marker); nothing else did.
+  //
+  // Half-open on demand: after PARK_PROBE_INTERVAL_MS, ONE caller's request is let
+  // through instead of being refused. Success serves the model; failure re-stamps
+  // nothing and only restarts the clock, so the cost is bounded to two probes an hour.
+  private readonly probeAt = new Map<string, number>();
   // Models parked by a DAILY free-tier exhaustion (as opposed to a burst rate
   // limit or a policy refusal). Only these defer to the on-disk refill marker:
   // a burst park is the daemon's own timing and must not be cleared just
@@ -331,6 +350,9 @@ export class RuntimeCatalog {
     }
     const ms = Math.min(Math.max(retryAfterMs ?? DEFAULT_COOLDOWN_MS, 1_000), MAX_RATE_LIMIT_COOLDOWN_MS);
     this.coolUntil.set(id, Date.now() + ms);
+    // A fresh park starts the probe clock: the half-open attempt is due one full
+    // interval from now, not immediately (the upstream just said no).
+    this.probeAt.set(id, Date.now());
     if (reason) this.parkReason.set(id, reason);
   }
 
@@ -355,12 +377,14 @@ export class RuntimeCatalog {
     const ms = Math.min(Math.max(Math.min(asked, toMidnight), 1_000), QUOTA_COOLDOWN_MAX_MS);
     this.coolUntil.set(id, Date.now() + ms);
     this.quotaParked.add(id);
+    this.probeAt.set(id, Date.now());
     if (reason) this.parkReason.set(id, reason);
   }
 
   // upstream refused this model (401/403), usually about egress location, not the request
   markRefused(id: string, reason?: { status: number; message: string }): void {
     this.coolUntil.set(id, Date.now() + REFUSED_COOLDOWN_MS);
+    this.probeAt.set(id, Date.now());
     if (reason) this.parkReason.set(id, reason);
   }
 
@@ -384,6 +408,7 @@ export class RuntimeCatalog {
     if (until <= now) {
       this.coolUntil.delete(id);
       this.parkReason.delete(id);
+      this.probeAt.delete(id);
       return false;
     }
     return true;
@@ -395,6 +420,7 @@ export class RuntimeCatalog {
     this.coolUntil.delete(id);
     this.parkReason.delete(id);
     this.quotaParked.delete(id);
+    this.probeAt.delete(id);
   }
 
   // True when this model's park came from a daily free-tier exhaustion, i.e.
@@ -402,6 +428,30 @@ export class RuntimeCatalog {
   // authority on when it may be probed again.
   isQuotaParked(id: string): boolean {
     return this.quotaParked.has(id);
+  }
+
+  /**
+   * Should this request be let through to the upstream as a half-open PROBE?
+   *
+   * A park is a prediction. If the prediction is wrong the model is healthy while the
+   * lane refuses it, and nothing would ever discover that: the parked path answers a
+   * synthetic 429 without asking anyone. After `PARK_PROBE_INTERVAL_MS` one caller's
+   * request goes to the real upstream instead.
+   *
+   * Returns false for a model that is not parked at all — that request is not a probe,
+   * it is ordinary traffic.
+   */
+  probeDue(id: string, now = Date.now()): boolean {
+    if (!this.isCoolingDown(id, now)) return false;
+    const at = this.probeAt.get(id) ?? 0;
+    return now - at >= PARK_PROBE_INTERVAL_MS;
+  }
+
+  // Record that a probe was spent, so the next one waits another interval even when the
+  // upstream refuses again. Without this, a still-dead model would be probed by EVERY
+  // request once the first interval elapsed.
+  noteProbe(id: string, now = Date.now()): void {
+    this.probeAt.set(id, now);
   }
 
   // The upstream rejection that parked this model, when one was recorded.

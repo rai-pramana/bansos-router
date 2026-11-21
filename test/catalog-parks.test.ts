@@ -138,3 +138,68 @@ test("a daily Retry-After inside the day is honoured exactly, not clamped to 15 
   assert.ok(park!.remainingMs > 5 * 60 * 60_000,
     `an hourly limit must not be shortened to 15min; got ${Math.round(park!.remainingMs / 60_000)}m`);
 });
+
+// A park is a prediction, and a wrong prediction must not hide a healthy model.
+//
+// Before this, every request to a parked model was answered with a synthetic 429 and the
+// upstream was never asked again, so a model that had recovered stayed invisible until its
+// deadline -- up to a day, now that a yearly budget parks to the next UTC refill.
+test("a parked model is not probed immediately, then one probe becomes due", () => {
+  const catalog = build(["m"]);
+  const t0 = Date.now();
+  catalog.markRateLimited("m", 6 * 60 * 60_000);
+
+  assert.equal(catalog.probeDue("m", t0 + 1_000), false,
+    "the upstream just said no; probing a second later is just the request it refused");
+  assert.equal(catalog.probeDue("m", t0 + 30 * 60_000 - 1_000), false, "still inside the interval");
+  assert.equal(catalog.probeDue("m", t0 + 30 * 60_000 + 1_000), true, "one probe is due");
+
+  // Spending the probe restarts the clock: without this every request after the first
+  // interval would hammer the dead model.
+  catalog.noteProbe("m", t0 + 30 * 60_000 + 1_000);
+  assert.equal(catalog.probeDue("m", t0 + 30 * 60_000 + 2_000), false, "the probe was spent");
+  assert.equal(catalog.probeDue("m", t0 + 60 * 60_000 + 2_000), true, "the next one is due later");
+});
+
+test("a model that is not parked is never a probe, it is ordinary traffic", () => {
+  const catalog = build(["m"]);
+  assert.equal(catalog.probeDue("m"), false);
+  assert.equal(catalog.probeDue("unknown-model"), false);
+});
+
+test("clearing a park also clears its probe clock", () => {
+  const catalog = build(["m"]);
+  catalog.markQuotaExhausted("m", 3_512_942_000);
+  assert.equal(catalog.probeDue("m", Date.now() + 31 * 60_000), true);
+
+  catalog.clearPark("m");
+  assert.equal(catalog.isCoolingDown("m"), false);
+  assert.equal(catalog.probeDue("m", Date.now() + 31 * 60_000), false,
+    "a cleared park must not leave a stale probe due");
+});
+
+// The half-open probe must CLEAR the park before the attempt, not after a success:
+// the attempt is the evidence. A 200 then leaves the model serving normally, and a fresh
+// 429 re-parks it with the upstream's own new window. Clearing only on success would leave
+// a recovered model answering one request per interval until its old deadline.
+test("a probe clears the park, so a recovered model serves normally afterwards", () => {
+  const catalog = build(["m"]);
+  const t0 = Date.now();
+  catalog.markRateLimited("m", 6 * 60 * 60_000);
+  assert.equal(catalog.isCoolingDown("m", t0 + 31 * 60_000), true);
+
+  // what the daemon does when the probe is due
+  assert.equal(catalog.probeDue("m", t0 + 31 * 60_000), true);
+  catalog.clearPark("m");
+  catalog.noteProbe("m", t0 + 31 * 60_000);
+
+  // 200: the model is plain traffic again, not a probe target
+  assert.equal(catalog.isCoolingDown("m", t0 + 31 * 60_000), false, "a cleared park serves");
+  assert.equal(catalog.probeDue("m", t0 + 31 * 60_000), false, "and is no longer parked at all");
+  assert.equal(catalog.isQuotaParked("m"), false, "a 200 disproves a quota park too");
+
+  // 429 again: the normal path re-parks with the upstream's own window
+  catalog.markRateLimited("m", 8_000);
+  assert.equal(catalog.isCoolingDown("m", Date.now() + 1_000), true, "a failed probe re-parks");
+  assert.equal(catalog.probeDue("m", Date.now() + 1_000), false, "with a fresh probe clock");
+});

@@ -2419,6 +2419,28 @@ async function runChatForward(
         catalog.clearPark(current.id);
       }
     }
+    // Half-open probe (see `catalog.probeDue`).
+    //
+    // A park is a PREDICTION: it comes from a Retry-After that can drift, a window the
+    // provider may lift early, or our own burst timing. Answering every request with a
+    // synthetic 429 and never asking the upstream again means a model that has RECOVERED
+    // stays hidden until the deadline - and since a yearly budget now parks to the next
+    // UTC refill, that is up to a day of refusing a healthy model with no evidence.
+    //
+    // So once per interval, one caller's request goes to the real upstream instead. The
+    // park is CLEARED before that attempt rather than after a success, because the
+    // attempt itself is the evidence: a 200 leaves the model serving normally, and a
+    // fresh 429 re-parks it through the normal path with the upstream's own new window.
+    // Clearing only on success instead would leave a recovered model answering one
+    // request per interval until its old deadline - still hidden, just less completely.
+    if (parkedMs > 0 && catalog.probeDue(current.id)) {
+      catalog.clearPark(current.id);
+      catalog.noteProbe(current.id);
+      parkedMs = 0;
+      process.stderr.write(
+        `[bansos] half-open probe: ${current.id} was parked, asking the upstream again\n`,
+      );
+    }
     if (parkedMs > 0) {
       transientError = {
         status: 429,
