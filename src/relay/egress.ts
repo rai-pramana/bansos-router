@@ -14,6 +14,7 @@ import {
   warpAvailable,
 } from "./warp.js";
 import {
+  allProxies,
   isFreeProxy,
   noteProxyFailed,
   noteProxyServed,
@@ -294,6 +295,19 @@ const TAIL_BUDGET_MS = envMs("BANSOS_TAIL_BUDGET_MS", 20_000);
 const PROXY_MIN_EXIT_MS = 6_000;
 
 /**
+ * The least time a FREE exit may be given.
+ *
+ * Higher than the paid floor, because the free tier is measurably slower: probed
+ * 2026-11-21 against kilo with real chat turns, harvested free exits answered in
+ * 6.5-11.2s TTFB while the configured residential exits answered in 3.5-4.4s. Funding a
+ * free exit at the paid floor meant the tail gave it 7.5s and the attempt was cut off
+ * before the exit could answer at its own measured speed - work paid for, capacity never
+ * seen. 10s covers the measured TTFB with headroom, and the selector then asks ONE free
+ * exit properly instead of two that cannot finish.
+ */
+const FREE_PROXY_MIN_EXIT_MS = 10_000;
+
+/**
  * The share of the failure budget the pre-walk identity phase may spend.
  *
  * The phase exists to find a DIFFERENT identity; it is not the fleet walk and must not
@@ -441,16 +455,40 @@ async function proxyAttempt(
   // failure and wrongly strike the exit).
   if (!(budgetMs > 0)) return null;
   if (!(await proxyEgressAvailable())) return null;
-  // How many exits this attempt can HONESTLY fund. Asking four with only 20s would make
-  // the last one's slice shorter than a healthy exit needs (6s p90 with headroom), and a
-  // truncated attempt is scored as a transport failure - striking an exit that was never
-  // really tried. So the count follows the clock: min(wanted, budget/floorm).
-  const affordable = Math.max(1, Math.floor(budgetMs / PROXY_MIN_EXIT_MS));
-  const exits = pickProxies(Math.min(PROXY_EXITS_PER_ATTEMPT, affordable));
+  // How many exits this attempt can HONESTLY fund.
+  //
+  // Asking four with only 20s would make the last one's slice shorter than a healthy
+  // exit needs, and a truncated attempt is wasted work. The count therefore follows the
+  // clock - but the clock each exit needs is NOT the same for both tiers, which is the
+  // part this used to get wrong.
+  //
+  // Measured 2026-11-21 against kilo, real chat turns:
+  //   paid residential exits   TTFB 3.5-4.4s
+  //   harvested free exits     TTFB 6.5-11.2s   (two of five were already 429)
+  //
+  // A flat 6s floor gave a free exit 7.5s on a 20s tail: shorter than its own measured
+  // TTFB, so the attempt was guaranteed to be cut off before it could answer. It then
+  // read as a timeout (correctly, after this file's other fix) and the tail paid the
+  // seconds for nothing. Fund one free exit properly instead of two that cannot finish.
+  const pickFor = (want: number, available: number): string[] => {
+    const chosen: string[] = [];
+    let left = available;
+    // Free exits first, exactly as the ladder orders them - but each one is only taken
+    // when the remaining clock can actually cover its tier's measured answer time.
+    for (const p of pickProxies(Math.min(PROXY_EXITS_PER_ATTEMPT * 2, allProxies().length))) {
+      if (chosen.length >= want) break;
+      const need = isFreeProxy(p) ? FREE_PROXY_MIN_EXIT_MS : PROXY_MIN_EXIT_MS;
+      if (left < need) continue;
+      chosen.push(p);
+      left -= need;
+    }
+    return chosen;
+  };
+  const exits = pickFor(PROXY_EXITS_PER_ATTEMPT, budgetMs);
   if (exits.length === 0) return null;
 
   // ONE clock across the exits, and each exit gets a FAIR SHARE of it - floored at the
-  // time a healthy exit actually needs.
+  // time that exit's tier actually needs.
   //
   // Asking a single exit meant a hung one ate the whole budget and the rest of the pool
   // was never tried - measured 2026-11-20 18:18: an 8005ms 429 on kilo while the pool
@@ -471,7 +509,8 @@ async function proxyAttempt(
     const left = remaining();
     if (left <= 0) break;
     const exitsLeft = exits.length - i;
-    const share = Math.max(PROXY_MIN_EXIT_MS, Math.floor(left / exitsLeft));
+    const floor = isFreeProxy(proxy) ? FREE_PROXY_MIN_EXIT_MS : PROXY_MIN_EXIT_MS;
+    const share = Math.max(floor, Math.floor(left / exitsLeft));
     const slice = Math.min(left, share);
     // A refusal on ONE exit says nothing about the next one: they are different
     // addresses with their own rows, which is the whole reason the pool exists.

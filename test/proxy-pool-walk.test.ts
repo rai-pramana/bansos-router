@@ -23,30 +23,39 @@ const egress = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "rela
 const pool = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "relay", "proxy-egress.ts"), "utf8");
 
 test("proxyAttempt walks more than one exit, and only as many as it can fund", () => {
-  assert.match(egress, /const affordable = Math\.max\(1, Math\.floor\(budgetMs \/ PROXY_MIN_EXIT_MS\)\);/,
-    "the attempt must derive the exit count from the clock it actually has");
-  assert.match(egress, /const exits = pickProxies\(Math\.min\(PROXY_EXITS_PER_ATTEMPT, affordable\)\);/,
+  // The count follows the clock, and the clock each exit needs depends on its TIER:
+  // a free exit answers in 6.5-11.2s TTFB while a paid one answers in 3.5-4.4s
+  // (measured 2026-11-21). A single flat floor could only be right for one of them.
+  assert.match(egress, /const FREE_PROXY_MIN_EXIT_MS = 10_000;/,
+    "the free tier needs its own floor, above the paid one");
+  assert.match(egress, /const PROXY_MIN_EXIT_MS = 6_000;/,
+    "the paid floor still covers the measured p90 (5.13s)");
+  assert.match(egress, /const need = isFreeProxy\(p\) \? FREE_PROXY_MIN_EXIT_MS : PROXY_MIN_EXIT_MS;/,
+    "the selector must price each exit at its own tier's cost");
+  assert.match(egress, /if \(left < need\) continue;/,
+    "an exit the clock cannot fund must be SKIPPED, not asked and cut off");
+  assert.match(egress, /const exits = pickFor\(PROXY_EXITS_PER_ATTEMPT, budgetMs\);/,
     "the attempt must ask for several exits, but never more than it can pay for");
   assert.match(egress, /for \(let i = 0; i < exits\.length; i\+\+\) \{\n\s*const proxy = exits\[i\]!;/,
     "a refused or hung exit must move to the NEXT exit");
   // The regression this guards: asking PROXY_EXITS_PER_ATTEMPT unconditionally makes the
-  // last exit's slice shorter than a healthy exit needs, and a truncated attempt is
-  // scored as a transport failure - striking an exit that was never really tried.
+  // last exit's slice shorter than that exit needs, so the work is paid for and never
+  // finishes.
   assert.ok(!/pickProxies\(PROXY_EXITS_PER_ATTEMPT\)/.test(egress),
     "the count must follow the budget, not the constant");
 });
 
-test("the exits share ONE clock, floored at what a healthy exit needs", () => {
+test("the exits share ONE clock, floored at what that exit's tier needs", () => {
   // N exits with the full budget each would be N x budget - the sum-of-budgets bug
   // this file keeps re-learning. A plain division is wrong too: 4s/3 = 1.33s while a
   // healthy residential exit needs p50 4.08s / p90 5.13s, which would time out the
   // whole pool.
   assert.match(egress, /const deadline = Date\.now\(\) \+ budgetMs;/,
     "the attempt needs its own deadline");
-  assert.match(egress, /const PROXY_MIN_EXIT_MS = 6_000;/,
-    "the floor must cover the measured p90 (5.13s), not just the best case");
-  assert.match(egress, /const share = Math\.max\(PROXY_MIN_EXIT_MS, Math\.floor\(left \/ exitsLeft\)\);/,
-    "each exit must get the larger of its fair share and the floor");
+  assert.match(egress, /const floor = isFreeProxy\(proxy\) \? FREE_PROXY_MIN_EXIT_MS : PROXY_MIN_EXIT_MS;/,
+    "the floor must follow the exit's tier, not one number for both");
+  assert.match(egress, /const share = Math\.max\(floor, Math\.floor\(left \/ exitsLeft\)\);/,
+    "each exit must get the larger of its fair share and its tier's floor");
   assert.match(egress, /const slice = Math\.min\(left, share\);/,
     "the slice must never exceed what is actually left");
   assert.match(egress, /fetchWithWalkDeadline\(targetUrl, \{ \.\.\.init, proxy \} as RequestInit & \{ proxy: string \}, slice\)/,
