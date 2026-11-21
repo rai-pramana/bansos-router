@@ -1159,6 +1159,52 @@ export function isQuotaExhaustion(status: number, body: string, retryAfterMs?: n
   return retryAfterMs !== undefined && retryAfterMs >= 15 * 60_000;
 }
 
+// How long to park a zen model row after a quota 429: GROWING, not the whole day.
+//
+// The upstream's Retry-After is NOT a truthful cooldown on this lane. Measured
+// 2026-11-21 on production: one row answered 429 with `retry-after: 42787` (11.9h,
+// pointing at the next UTC midnight) and then served 200 again six minutes later,
+// while a sibling row absorbed 1.900 requests in nine minutes without a single 429.
+// The header names the daily REFILL moment; it says nothing about how long the
+// current refusal actually lasts.
+//
+// Parking for the header therefore converts a transient refusal into a dead model
+// for the rest of the day, and the daemon stops probing, so the capacity is never
+// rediscovered. Measured cost: the "de" row was closed until midnight after ONE 429
+// at 00:00:45 UTC while three independent lanes answered 200 for the same model all
+// day.
+//
+// So start short and escalate only while the refusals keep coming: a genuinely
+// exhausted row reaches the refill boundary after four parks, a transient one
+// recovers on the first probe after ten minutes. The ceiling is still the upstream's
+// own window (header or UTC midnight, whichever is earlier).
+const ZEN_QUOTA_PARK_STEPS_MS = [10 * 60_000, 20 * 60_000, 40 * 60_000, 80 * 60_000] as const;
+const ZEN_QUOTA_PARK_MAX_MS = 4 * 60 * 60_000;
+const _zenQuotaEscalation = new Map<string, { day: string; level: number }>();
+
+/** The park window for one quota 429 on a zen model row (grows per refusal, per UTC day). */
+export function zenQuotaParkWindowMs(modelId: string, retryAfterMs?: number, now: number = Date.now()): number {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const prev = _zenQuotaEscalation.get(modelId);
+  const level = prev && prev.day === day ? prev.level + 1 : 1;
+  _zenQuotaEscalation.set(modelId, { day, level });
+  const at = Math.min(level - 1, ZEN_QUOTA_PARK_STEPS_MS.length - 1);
+  const base = ZEN_QUOTA_PARK_STEPS_MS[at]!;
+  const grown = level > ZEN_QUOTA_PARK_STEPS_MS.length
+    ? base * 2 ** Math.min(level - ZEN_QUOTA_PARK_STEPS_MS.length, 4)
+    : base;
+  const toMidnight = nextUtcMidnight(now);
+  const ceiling = retryAfterMs !== undefined && retryAfterMs > 0
+    ? Math.min(retryAfterMs, toMidnight)
+    : toMidnight;
+  return Math.max(1_000, Math.min(grown, ZEN_QUOTA_PARK_MAX_MS, ceiling));
+}
+
+/** Test hook: forget the escalation ladder (a fresh day starts at the first step). */
+export function resetZenQuotaEscalationForTest(): void {
+  _zenQuotaEscalation.clear();
+}
+
 export const FAILOVER_CONTEXT_TOLERANCE = 0.9;
 
 export function pickFailover(
@@ -2878,12 +2924,18 @@ async function runChatForward(
         // NEXT request spreads onto a different address.
         const fleetExhausted = upstreamRes.headers.get(FLEET_EXHAUSTED_HEADER) === "1";
         if (isQuotaExhaustion(upstreamRes.status, text, retryAfterMs) && fleetExhausted) {
-          catalog.markQuotaExhausted(current.id, retryAfterMs, { status: upstreamRes.status, message: errorMsg });
-          // Close the probe lane for the upstream's own refill window so the
-          // watchers stop spending requests from an empty bucket. Without this
-          // the lane stays quiet only until someone runs the gate by hand.
+          // zen's Retry-After names the daily refill, not the real cooldown, so a single
+          // 429 must not park the row until midnight: escalate 10m -> 20m -> 40m -> 80m
+          // and only reach the refill boundary if the refusals keep coming. Every other
+          // upstream keeps the header's own window.
+          const parkMs = currentUpstream.id === "zen"
+            ? zenQuotaParkWindowMs(current.id, retryAfterMs)
+            : retryAfterMs;
+          catalog.markQuotaExhausted(current.id, parkMs, { status: upstreamRes.status, message: errorMsg });
+          // Close the probe lane for the same window so the watchers stop spending
+          // requests from a bucket that is refusing them.
           if (currentUpstream.id === "zen") {
-            noteZenQuotaExhaustedForModel(current.id, retryAfterMs);
+            noteZenQuotaExhaustedForModel(current.id, parkMs);
           }
         } else if (upstreamRes.status === 429) {
           // Either a burst limit, or one address's bucket is spent while the
