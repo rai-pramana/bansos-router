@@ -309,9 +309,15 @@ export async function laneReport(base: string): Promise<number> {
     console.log(`· parks       ${rows.length} (kind "quota" = daily row, will refill)`);
     for (const p of rows.slice(0, 12)) {
       // Short enough for one terminal line, and never cut mid-word: the reason is the
-      // whole point of the line, so a truncated "...pro" reads as a bug.
+      // whole point of the line, so a truncated "...pr" reads as a bug.
       const flat = (p.message ?? p.kind).replace(/\s+/g, " ").trim();
-      const why = flat.length > 58 ? `${flat.slice(0, 57).replace(/[\s,;:.-]+$/, "")}…` : flat;
+      const LIMIT = 58;
+      let why = flat;
+      if (flat.length > LIMIT) {
+        const cut = flat.slice(0, LIMIT);
+        const space = cut.lastIndexOf(" ");
+        why = `${(space > 20 ? cut.slice(0, space) : cut).replace(/[\s,;:.-]+$/, "")}…`;
+      }
       console.log(`    ${p.model.padEnd(40)} ${humanMs(p.remainingMs).padStart(6)} left (until ${clockOf(p.until)})  ${why}`);
     }
     if (rows.length > 12) console.log(`    ... and ${rows.length - 12} more`);
