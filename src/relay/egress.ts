@@ -320,6 +320,17 @@ const FREE_PROXY_MIN_EXIT_MS = 10_000;
  * here too and needed two thirds of the clock to fund its 4s exits - that is exactly why
  * it made the lane worse and moved to the tail. WARP answers in ~2.4s, so 4s covers it
  * with headroom and the walk keeps the other half.
+ *
+ * This bounds whether WARP is ALIVE, not how long its answer may take. For a
+ * NON-STREAMING request the two are indistinguishable: the response headers only arrive
+ * with the last token, so a 4s cap aborts a healthy generation that is still writing.
+ * Measured 2026-11-21 on kilo `baidu/ernie-5.5-flash-preview:free`, identical request:
+ *
+ *   4s budget   -> AbortError at 4007ms          (answer thrown away)
+ *   180s budget -> 200 OK at 28419ms, 6 000 tokens (complete)
+ *
+ * `warpAttempt` therefore lifts this cap for non-stream bodies, where the request
+ * ceiling (not this phase budget) is the honest bound.
  */
 const IDENTITY_PHASE_MS = Math.floor(FAILED_WALK_DEADLINE_MS / 2);
 
@@ -388,6 +399,27 @@ const REQUEST_CEILING_MS = envMs("BANSOS_REQUEST_CEILING_MS", 180_000);
  * single proxied request. Rotation is the expensive branch (~9s) and is
  * rate-limited to once a minute, because one IP carries ~7M tokens of kilo quota.
  */
+/**
+ * Does this request body ask for a streamed answer?
+ *
+ * The distinction decides whether a short budget is a liveness check or an answer
+ * cut-off: a streaming response returns its headers immediately (so the budget can be
+ * small), while a non-streaming one returns them only with the final token.
+ *
+ * Unparseable bodies are treated as streaming — the conservative choice, because a
+ * small budget on a body we do not understand can only cost a slow request, never a
+ * discarded answer.
+ */
+function isStreamingBody(body: RequestInit["body"]): boolean {
+  if (typeof body !== "string") return true;
+  try {
+    const parsed = JSON.parse(body) as { stream?: unknown };
+    return parsed?.stream === true;
+  } catch {
+    return true;
+  }
+}
+
 async function warpAttempt(
   targetUrl: string,
   init: RequestInit,
@@ -396,6 +428,13 @@ async function warpAttempt(
   budgetMs: number = FAILED_WALK_DEADLINE_MS,
 ): Promise<Response | null> {
   if (!(await warpAvailable())) return null;
+  // A NON-STREAMING answer sends its headers only with the last token, so a budget
+  // sized for "is this identity alive" (4s) aborts a healthy long generation.
+  // Measured 2026-11-21 on kilo: 4s -> AbortError at 4007ms, 180s -> 200 at 28419ms
+  // for the identical request. For that shape the honest bound is the request
+  // ceiling, not the identity phase's liveness check.
+  const nonStreaming = !isStreamingBody(init.body);
+  const effectiveBudget = nonStreaming ? Math.max(budgetMs, REQUEST_CEILING_MS) : budgetMs;
   const serve = (res: Response): Response => {
     signalWarpServed(u.origin, model);
     noteWarpServed();
@@ -410,7 +449,7 @@ async function warpAttempt(
   // never cut off mid-stream.
   const proxied = (): Promise<Response> =>
     fetchWithWalkDeadline(targetUrl, { ...init, proxy: WARP_PROXY_URL } as RequestInit & { proxy: string },
-      budgetMs);
+      effectiveBudget);
 
   try {
     const warpStartedAt = Date.now();
@@ -814,6 +853,13 @@ async function fetchBounded(
   init: RequestInit,
   budgetMs: number,
 ): Promise<Response> {
+  // A NON-STREAMING answer sends its headers only with the last token, so a budget
+  // sized to detect a dead identity cuts a healthy long generation instead. The
+  // request ceiling is the honest bound for that shape; the small budget stays for
+  // streams, where headers land immediately.
+  const effective = isStreamingBody(init.body)
+    ? budgetMs
+    : Math.max(budgetMs, REQUEST_CEILING_MS);
   // A non-positive budget means the CALLER made a mistake, not that the upstream
   // refused. Answering with a synthetic 429 here invented a rate limit for capacity
   // that was never asked - 22 of 98 429s in one three-hour window were fabricated this
@@ -829,7 +875,7 @@ async function fetchBounded(
   // 9.5-12.7 s tails on a documented 8 s path came from (measured 2026-11-19,
   // 21:40-21:41). The budget must win even when a caller signal exists; the caller
   // signal is only an additional way to abort.
-  return fetchWithWalkDeadline(targetUrl, init, budgetMs);
+  return fetchWithWalkDeadline(targetUrl, init, effective);
 }
 
 /**
