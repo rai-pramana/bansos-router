@@ -76,9 +76,23 @@ test("rate-limit cooldown expires on its own and is capped", () => {
   assert.equal(cat.isCoolingDown("b", t0 + 59_000), true);
   assert.equal(cat.isCoolingDown("b", t0 + 61_000), false);
 
-  // a wild Retry-After must not take a model out for hours
+  // A Retry-After inside a DAY is honoured, not floored at 15 minutes.
+  //
+  // The old rule capped every 429 at a quarter hour, which was wrong in both directions:
+  // an hourly limit reopened 45 minutes early, and a YEARLY one (measured 2026-11-21:
+  // OVH states x-ratelimit-limit-year: 1 and retry-after 3 512 942s) reopened every 15
+  // minutes forever against a model that could not answer until the year turned.
   cat.markRateLimited("c", 6 * 60 * 60_000);
-  assert.equal(cat.isCoolingDown("c", t0 + 16 * 60_000), false, "capped at 15 minutes");
+  assert.equal(cat.isCoolingDown("c", t0 + 16 * 60_000), true,
+    "a 6h window must not be shortened to 15 minutes");
+  assert.equal(cat.isCoolingDown("c", t0 + 7 * 60 * 60_000), false, "it still expires on its own");
+
+  // Longer than a day is a spent QUOTA window, not a burst: the park takes the quota
+  // path and is clamped to the next UTC refill, never to the raw 40-day header.
+  cat.markRateLimited("d", 3_512_942_000);
+  assert.equal(cat.isQuotaParked("d"), true, "a yearly budget is a quota park");
+  assert.equal(cat.isCoolingDown("d", t0 + 25 * 60 * 60_000), false,
+    "clamped to the next UTC refill, never past a day");
 
   assert.equal(cat.isCoolingDown("never-limited"), false);
 });

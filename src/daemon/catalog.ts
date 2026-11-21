@@ -9,7 +9,12 @@ import { CATALOG_FILE, RETIRED_FILE, readJson, writeJsonAtomic } from "./state";
 import { nextUtcMidnight } from "./zen-gate";
 
 const DEFAULT_COOLDOWN_MS = 60_000;
-const MAX_COOLDOWN_MS = 15 * 60_000;
+// A burst rate limit's ceiling. A provider that answers 429 with a Retry-After longer
+// than this is not rate limiting a burst - it is telling us a QUOTA window is spent
+// (measured 2026-11-21: OVH's free endpoint meters one request per YEAR per model and
+// reports retry-after 3 512 942s). Those take the quota path instead, where the window
+// is clamped to the next UTC refill.
+const MAX_RATE_LIMIT_COOLDOWN_MS = 24 * 60 * 60_000;
 // A 429 the FLEET DID NOT UNANIMOUSLY ANSWER is about the addresses this request
 // happened to try, not about the model. On a per-egress-address limiter (kilo,
 // llm7, beat) the next request would land on a different address with its own
@@ -299,9 +304,32 @@ export class RuntimeCatalog {
     return this.upstreams.map((u) => u.id);
   }
 
-  // park a 429'd model so the next request skips it; Retry-After sets the time, else a minute
+  /**
+   * Park a 429'd model so the next request skips it; Retry-After sets the time.
+   *
+   * The window is honoured up to a DAY, not the flat 15 minutes this used to cap at.
+   * A 429 is not always a burst: measured 2026-11-21 against OVH, whose free endpoint
+   * states its budget in the response itself —
+   *
+   *   x-ratelimit-limit-year: 1
+   *   x-ratelimit-remaining-year: 0
+   *   retry-after: 3512942          (40.7 days)
+   *
+   * One request per YEAR per model. Capped at 15 minutes, the daemon re-probed a model
+   * that cannot answer for the rest of the year every quarter hour, forever, and
+   * `bansos doctor --lanes` reported "12m left" instead of the truth.
+   *
+   * A window LONGER than a day is not a rate limit at all — it is a spent quota, and it
+   * takes the quota path (clamped to the next UTC refill, same rule as
+   * `markQuotaExhausted`, so a drifted header can never hide a model past the moment it
+   * actually comes back).
+   */
   markRateLimited(id: string, retryAfterMs?: number, reason?: { status: number; message: string }): void {
-    const ms = Math.min(Math.max(retryAfterMs ?? DEFAULT_COOLDOWN_MS, 1_000), MAX_COOLDOWN_MS);
+    if (retryAfterMs !== undefined && retryAfterMs > MAX_RATE_LIMIT_COOLDOWN_MS) {
+      this.markQuotaExhausted(id, retryAfterMs, reason);
+      return;
+    }
+    const ms = Math.min(Math.max(retryAfterMs ?? DEFAULT_COOLDOWN_MS, 1_000), MAX_RATE_LIMIT_COOLDOWN_MS);
     this.coolUntil.set(id, Date.now() + ms);
     if (reason) this.parkReason.set(id, reason);
   }
