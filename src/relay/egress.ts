@@ -594,6 +594,9 @@ async function proxyAttempt(
   // TTFB, so the attempt was guaranteed to be cut off before it could answer. It then
   // read as a timeout (correctly, after this file's other fix) and the tail paid the
   // seconds for nothing. Fund one free exit properly instead of two that cannot finish.
+  // The row this attempt is spending: an exit's quota bucket is per (address,
+  // deployment, model), so its refusal must bench it for THIS row only.
+  const scope = { origin: u.origin, model };
   const pickFor = (want: number, available: number): string[] => {
     const chosen: string[] = [];
     let left = available;
@@ -605,7 +608,7 @@ async function proxyAttempt(
     // discard them all).
     const tierOk = (p: string): boolean =>
       tier === "all" ? true : tier === "free" ? isFreeProxy(p) : !isFreeProxy(p);
-    for (const p of pickProxies(allProxies().length).filter(tierOk)) {
+    for (const p of pickProxies(allProxies().length, scope).filter(tierOk)) {
       if (chosen.length >= want) break;
       const need = isFreeProxy(p) ? FREE_PROXY_MIN_EXIT_MS : PROXY_MIN_EXIT_MS;
       if (left < need) continue;
@@ -662,7 +665,7 @@ async function proxyAttempt(
     try {
       const res = await proxied();
       if (res.status !== 429 && res.status !== 402) {
-        noteProxyServed(proxy);
+        noteProxyServed(proxy, Date.now(), scope);
         // Label the tier that actually served: "proxy" vs "proxy-free" is the only way to
         // read back whether the free tier added capacity or just latency.
         return markRelayUsed(res, isFreeProxy(proxy) ? FREE_PROXY_IDENTITY_LABEL : PROXY_IDENTITY_LABEL);
@@ -670,7 +673,7 @@ async function proxyAttempt(
       // This exit is spent, not broken: penalise briefly and move to the NEXT exit
       // rather than giving up on the pool.
       await res.body?.cancel();
-      noteProxyFailed(proxy, "refusal");
+      noteProxyFailed(proxy, "refusal", scope);
     } catch (err) {
       // Out of time is not out of order. Three outcomes, and they are genuinely
       // different measurements:

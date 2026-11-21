@@ -103,11 +103,11 @@ test("the ladder is WARP -> free pool -> walk -> house -> paid pool", () => {
 
 
 test("a refusal penalises the exit and continues", () => {
-  assert.match(egress, /await res\.body\?\.cancel\(\);\n\s*noteProxyFailed\(proxy, "refusal"\);/,
+  assert.match(egress, /await res\.body\?\.cancel\(\);\n\s*noteProxyFailed\(proxy, "refusal", scope\);/,
     "a refused exit is penalised, then the loop must continue");
   // The old code fell straight through to `return null` after one refusal.
   const attemptBody = egress.slice(egress.indexOf("async function proxyAttempt"), egress.indexOf("const _warpServed"));
-  const refusalIdx = attemptBody.indexOf('noteProxyFailed(proxy, "refusal")');
+  const refusalIdx = attemptBody.indexOf('noteProxyFailed(proxy, "refusal", scope)');
   assert.ok(refusalIdx > 0, "the refusal branch must exist");
   const afterRefusal = attemptBody.slice(refusalIdx);
   assert.ok(/^\s*\}\s*catch/.test(afterRefusal.replace(/^[^\n]*\n/, "")),
@@ -115,7 +115,7 @@ test("a refusal penalises the exit and continues", () => {
 });
 
 test("the pool can be asked for an ordered set of exits", () => {
-  assert.match(pool, /export function pickProxies\(limit = 3\): string\[\]/,
+  assert.match(pool, /export function pickProxies\(limit = 3, scope\?: ProxyScope\): string\[\]/,
     "pickProxies must exist with a bounded default");
   // FREE-FIRST, then least-recently-served within each tier: the paid pool is the
   // backstop before the house IP, so a free exit that can answer must be asked first.
@@ -142,11 +142,17 @@ test("the free tier is a file-backed tier that precedes the paid pool", () => {
   // a working free address eight ninths of the time.
   assert.match(pool, /const FREE_PROXY_PENALTY_MS = 12_000;/,
     "the free tier needs its own, shorter penalty");
-  assert.match(pool, /h\.until = Date\.now\(\) \+ \(isFreeProxy\(url\) \? FREE_PROXY_PENALTY_MS : PROXY_PENALTY_MS\);/,
+  assert.match(pool, /const until = Date\.now\(\) \+ \(isFreeProxy\(url\) \? FREE_PROXY_PENALTY_MS : PROXY_PENALTY_MS\);/,
     "a refusal must rest a free exit for 12s and a paid one for the paid duration");
+  // Scoped to the (deployment, model) row when the caller knows it: the refusal is that
+  // model's quota speaking, and a global bench throws away capacity for other models.
+  assert.match(pool, /if \(scope\) h\.rows\.set\(rowKey\(scope\.origin, scope\.model\), until\);/,
+    "a refusal must be recorded per row, not against the whole exit");
   // A transport failure is still a broken exit, free or not.
   const failBody = pool.slice(pool.indexOf("export function noteProxyFailed"));
-  assert.match(failBody.slice(0, 900), /h\.failures \+= 1;\n\s*h\.until = Date\.now\(\) \+ PROXY_PENALTY_MS;/,
+  // Window widened when the refusal branch grew its per-row note: the transport arm now
+  // sits ~1.2 KB into the function, and a 900-char slice silently stopped covering it.
+  assert.match(failBody.slice(0, 1800), /h\.failures \+= 1;\n\s*h\.until = Date\.now\(\) \+ PROXY_PENALTY_MS;/,
     "a transport failure must earn the full penalty regardless of tier");
 });
 

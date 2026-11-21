@@ -189,3 +189,42 @@ test("pickProxy returns null when every exit is penalised", () => {
   assert.equal(pickProxy(), null);
   clearPool();
 });
+
+/**
+ * The refusal is scoped to the ROW, not to the exit.
+ *
+ * The bucket upstream is keyed on (egress address, deployment, model), and the gateways
+ * this pool serves prove it: measured on kilo, several models answer 200 through one
+ * address while another model answers 429 through the SAME address at the same second.
+ * A global bench therefore discarded capacity that was really there.
+ */
+test("a refusal benches the exit for that model only", () => {
+  process.env.BANSOS_PROXY_EGRESS = A;
+  resetProxyEgress();
+  const kilo = "https://api.kilo.ai";
+  noteProxyFailed(A, "refusal", { origin: kilo, model: "model-a" });
+
+  assert.deepEqual(liveProxies(Date.now(), { origin: kilo, model: "model-b" }), [A],
+    "another model on the same gateway must still see the exit as usable");
+  assert.deepEqual(liveProxies(Date.now(), { origin: kilo, model: "model-a" }), [],
+    "the refused row must rest");
+  assert.deepEqual(liveProxies(Date.now(), { origin: "https://api.llm7.io", model: "model-a" }), [A],
+    "a different deployment has its own bucket");
+
+  // A success on another row clears that row, not the whole exit's history.
+  noteProxyServed(A, Date.now(), { origin: kilo, model: "model-b" });
+  assert.deepEqual(liveProxies(Date.now(), { origin: kilo, model: "model-a" }), [],
+    "serving model-b does not unspend model-a");
+  resetProxyEgress();
+});
+
+test("a transport failure benches the exit for every model", () => {
+  process.env.BANSOS_PROXY_EGRESS = A;
+  resetProxyEgress();
+  const kilo = "https://api.kilo.ai";
+  noteProxyFailed(A, "transport", { origin: kilo, model: "model-a" });
+
+  assert.deepEqual(liveProxies(Date.now(), { origin: kilo, model: "model-b" }), [],
+    "a broken exit is broken for every row - that is about the exit, not a quota");
+  resetProxyEgress();
+});

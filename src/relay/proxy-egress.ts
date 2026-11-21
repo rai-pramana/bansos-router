@@ -193,6 +193,25 @@ interface ProxyHealth {
   failures: number;
   until: number;
   lastOkAt: number;
+  /**
+   * Refusals per (target, model) row.
+   *
+   * The upstream counts a quota bucket per (egress address, deployment, model), so an exit
+   * that answered 429 for one model is still a candidate for every OTHER model on the same
+   * gateway. Measured on this install: several kilo models answer 200 while another answers
+   * 429 through the same address at the same second. Benching the exit globally for 60s
+   * therefore threw away capacity that was there - the same mistake the relay walk already
+   * avoids with `penaltyKey(url, target, model)`.
+   *
+   * Only refusals are scoped. A transport failure or a timeout says something about the
+   * EXIT (dead, or too slow for our slice), not about a model's quota.
+   */
+  rows: Map<string, number>;
+}
+
+/** Key for one (deployment, model) row of an exit's refusals. */
+function rowKey(origin: string, model?: string): string {
+  return `${origin}|${model ?? ""}`;
 }
 
 const _health = new Map<string, ProxyHealth>();
@@ -200,26 +219,35 @@ const _health = new Map<string, ProxyHealth>();
 function healthOf(url: string): ProxyHealth {
   let h = _health.get(url);
   if (!h) {
-    h = { failures: 0, until: 0, lastOkAt: 0 };
+    h = { failures: 0, until: 0, lastOkAt: 0, rows: new Map() };
     _health.set(url, h);
   }
   return h;
 }
 
-/** Proxies that are configured and not currently penalised. */
-export function liveProxies(now = Date.now()): string[] {
+export interface ProxyScope {
+  origin: string;
+  model?: string;
+}
+
+/** Proxies that are configured and not penalised for this row. */
+export function liveProxies(now = Date.now(), scope?: ProxyScope): string[] {
+  const key = scope ? rowKey(scope.origin, scope.model) : "";
   return allProxies().filter((url) => {
     const h = healthOf(url);
-    return h.failures < PROXY_MAX_FAILURES && h.until <= now;
+    if (h.failures >= PROXY_MAX_FAILURES || h.until > now) return false;
+    if (key && (h.rows.get(key) ?? 0) > now) return false;
+    return true;
   });
 }
 
-/** A proxy answered successfully: clear its penalty and remember when. */
-export function noteProxyServed(url: string, at = Date.now()): void {
+/** A proxy answered successfully: clear this row's penalty (and any global one). */
+export function noteProxyServed(url: string, at = Date.now(), scope?: ProxyScope): void {
   const h = healthOf(url);
   h.failures = 0;
   h.until = 0;
   h.lastOkAt = at;
+  if (scope) h.rows.delete(rowKey(scope.origin, scope.model));
 }
 
 /**
@@ -238,12 +266,20 @@ export function noteProxyServed(url: string, at = Date.now()): void {
  *   scores a `timedOut` transport failure. Without this, three slow turns permanently
  *   dropped a working exit for being slow rather than broken.
  */
-export function noteProxyFailed(url: string, kind: "refusal" | "transport" | "timeout"): void {
+export function noteProxyFailed(
+  url: string,
+  kind: "refusal" | "transport" | "timeout",
+  scope?: ProxyScope,
+): void {
   const h = healthOf(url);
   if (kind === "refusal") {
     // A free exit recovers in ~10s, a paid one in minutes. Resting it for the paid
     // duration would bench a working address, which is why these differ.
-    h.until = Date.now() + (isFreeProxy(url) ? FREE_PROXY_PENALTY_MS : PROXY_PENALTY_MS);
+    const until = Date.now() + (isFreeProxy(url) ? FREE_PROXY_PENALTY_MS : PROXY_PENALTY_MS);
+    // Scoped to the row when the caller knows it: the refusal is that model's quota
+    // speaking, not the exit's. Without a scope it stays the old global bench.
+    if (scope) h.rows.set(rowKey(scope.origin, scope.model), until);
+    else h.until = until;
     return;
   }
   if (kind === "timeout") {
@@ -310,8 +346,8 @@ export function pickProxy(): string | null {
  * never-served free exit (lastOkAt 0) would outrank a paid exit that just worked - true
  * here by luck, false the moment the tiers are reversed.
  */
-export function pickProxies(limit = 3): string[] {
-  const live = liveProxies();
+export function pickProxies(limit = 3, scope?: ProxyScope): string[] {
+  const live = liveProxies(Date.now(), scope);
   if (!live.length) return [];
   return live
     .map((url) => ({ url, at: healthOf(url).lastOkAt, free: isFreeProxy(url) }))
