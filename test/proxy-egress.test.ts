@@ -29,6 +29,7 @@ import {
   liveProxies,
   noteProxyFailed,
   noteProxyServed,
+  noteProxyUnreachable,
   pickProxy,
   proxyEgressConfigured,
   resetProxyEgress,
@@ -106,6 +107,17 @@ test("a timeout benches the exit briefly but never retires it", () => {
   assert.deepEqual(liveProxies(Date.now() + 60_000), [A]);
   // But it does rest, so the next request does not immediately retry the same slow exit.
   assert.deepEqual(liveProxies(Date.now()), []);
+  clearPool();
+});
+
+test("an exit that never connects is retired, unlike one that is merely slow", () => {
+  setPool(A);
+  // A harvested list always contains black holes: measured 2026-11-21, one of four exits
+  // accepted the CONNECT and then produced nothing (30s twice, zero bytes). If that were
+  // scored `timeout` it would carry no strike and come back forever, spending a full
+  // slice on every rotation.
+  for (let i = 0; i < 3; i++) noteProxyUnreachable(A);
+  assert.deepEqual(liveProxies(Date.now() + 10 * 60_000), [], "a dead exit must leave the rotation");
   clearPool();
 });
 

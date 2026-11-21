@@ -541,13 +541,23 @@ async function proxyAttempt(
       // rather than giving up on the pool.
       await res.body?.cancel();
       noteProxyFailed(proxy, "refusal");
-    } catch {
-      // Out of time is not out of order. Only blame the exit when it had a real slice
-      // and still failed; a cut-short attempt is scored transient so a slow-but-working
-      // exit is not dropped for the rest of the daemon's life.
+    } catch (err) {
+      // Out of time is not out of order. Three outcomes, and they are genuinely
+      // different measurements:
+      //
+      //   the slice ran out on a connected exit  -> `timeout`, no strike (it is slow)
+      //   the exit never answered at all          -> strike (it is dead)
+      //   the exit answered with an error         -> strike (transport)
+      //
+      // A free exit's measured TTFB is 6.5-11.2s while the tail funds it 10s, so a slow
+      // exit is the common case and must not be retired for being slow. But a harvested
+      // list also carries black holes that accept the CONNECT and then produce nothing
+      // (measured: one exit, 30s twice, zero bytes), and those must be retired or they
+      // spend a full slice on every rotation forever.
       const elapsed = Date.now() - startedAt;
       const ranOutOfClock = elapsed >= slice - 250;
-      noteProxyFailed(proxy, ranOutOfClock ? "timeout" : "transport");
+      const refusedToConnect = err instanceof Error && /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|proxy/i.test(err.message);
+      noteProxyFailed(proxy, ranOutOfClock && !refusedToConnect ? "timeout" : "transport");
     }
   }
   return null;

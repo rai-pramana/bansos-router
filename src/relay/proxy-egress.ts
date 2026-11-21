@@ -251,6 +251,25 @@ export function noteProxyFailed(url: string, kind: "refusal" | "transport" | "ti
 }
 
 /**
+ * The exit accepted nothing at all: it never reached the upstream.
+ *
+ * This is the case the plain `timeout` kind cannot express, and it matters because a
+ * harvested list always contains black holes. Measured 2026-11-21 on the four exits in
+ * `~/.bansos/free-proxies.txt`: three answered a real kilo turn in 1.9-5.6s, and one
+ * (129.151.130.247:1111) accepted the CONNECT and then produced NOTHING - 30s twice,
+ * zero bytes. The refresher had verified it hours earlier, which is normal churn.
+ *
+ * Scoring that as a slow-but-working exit is a trap: `timeout` deliberately carries no
+ * strike, so a black hole would rest 12s and come back forever, spending a full slice
+ * on every rotation and never being retired. A failed CONNECT is evidence about the
+ * EXIT (it is dead), not about our clock, so it earns a strike exactly like a transport
+ * failure - while a genuinely slow exit still gets the no-strike timeout.
+ */
+export function noteProxyUnreachable(url: string): void {
+  noteProxyFailed(url, "transport");
+}
+
+/**
  * Which proxy to try next.
  *
  * LEAST recently served, not most. The first version did the opposite and it was
