@@ -573,7 +573,12 @@ async function proxyAttempt(
   // than fetch with an already-expired signal (which would look like a transport
   // failure and wrongly strike the exit).
   if (!(budgetMs > 0)) return null;
-  if (!(await proxyEgressAvailable())) return null;
+  // The availability probe tests ONE exit (`pickProxy()`), so on a 47-exit harvested pool
+  // a single dead pick reports the whole tier dead for the whole negative TTL - measured
+  // 2026-11-22 00:00 on kilo: a free exit answered in 2.7s while the tier was skipped and
+  // a PAID exit served the same request in 13s. The free tier therefore skips the probe
+  // and relies on its own per-exit outcomes; the paid pool keeps it (a fixed, small list).
+  if (tier !== "free" && !(await proxyEgressAvailable())) return null;
   // How many exits this attempt can HONESTLY fund.
   //
   // Asking four with only 20s would make the last one's slice shorter than a healthy
@@ -2249,13 +2254,15 @@ export async function relayFetch(
   // now, with per-identity "spent" cooldowns so a rung that has nothing for today's row
   // costs one refusal per minute instead of one per request.
   let warpTried = false;
-  if (egressOrder() === "warp-first" && !identitySpent("warp", u.origin, model)) {
+  if (egressOrder() === "warp-first" && !identitySpent("warp", u.origin, model)
+      && await warpAvailable()) {
     warpTried = true;
     const viaWarp = await warpAttempt(targetUrl, init, u, model, identityBudget(),
       !SHARED_POOL_TARGETS.has(u.origin));
     if (viaWarp) return viaWarp;
-    // Refused (429) or transport-failed: remember it for this row so the next requests
-    // walk straight to the free pool. `warpAttempt` returns null only for those two.
+    // Refused: remember it for this row so the next requests walk straight to the free
+    // pool. Only a refusal reaches here - `warpAvailable()` above already separated "our
+    // tunnel is down" from "the upstream said no", and the former must NOT bench the rung.
     markIdentitySpent("warp", u.origin, model);
   }
 
@@ -2272,9 +2279,12 @@ export async function relayFetch(
     const freeBudget = Math.min(FREE_PREWALK_BUDGET_MS,
       Math.max(0, REQUEST_CEILING_MS - (Date.now() - requestStartedAt)));
     if (freeBudget >= FREE_PROXY_MIN_EXIT_MS) {
+      // No spent-marker here: the pool has ~47 harvested exits, each with its own 12s
+      // penalty, so an exhausted tier already answers this call in one cheap pass. Marking
+      // the whole tier on the way out is what turned ONE dead exit into "the free pool is
+      // unusable" for a minute.
       const viaFree = await proxyAttempt(targetUrl, init, u, model, freeBudget, "free");
       if (viaFree) return viaFree;
-      markIdentitySpent("free", u.origin, model);
     }
   }
 
