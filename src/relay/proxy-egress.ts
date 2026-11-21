@@ -76,7 +76,11 @@ function configuredProxies(): string[] {
  *
  * Re-read when the file's mtime changes, so a refresh lands without a restart.
  */
-const FREE_FILE_DEFAULT = path.join(os.homedir(), ".bansos", "free-proxies.txt");
+// Resolved per call (see freeProxyFile): the default follows BANSOS_DIR so an isolated
+// state directory - a test, a doctor probe - does not inherit the LIVE free pool. Without
+// that, a test that stubs the fleet gets its request served by a real harvested exit and
+// then asserts on "the relay must receive exactly one request", which is what happened
+// when the free tier moved ahead of the walk.
 let _freeCache: { mtime: number; list: string[] } = { mtime: 0, list: [] };
 
 /**
@@ -87,7 +91,9 @@ let _freeCache: { mtime: number; list: string[] } = { mtime: 0, list: [] };
  * to retarget without a restart. Cheap either way: the stat below dominates.
  */
 function freeProxyFile(): string {
-  return process.env.BANSOS_FREE_PROXY_FILE || FREE_FILE_DEFAULT;
+  if (process.env.BANSOS_FREE_PROXY_FILE) return process.env.BANSOS_FREE_PROXY_FILE;
+  const dir = process.env.BANSOS_DIR || path.join(os.homedir(), ".bansos");
+  return path.join(dir, "free-proxies.txt");
 }
 
 function freeProxies(): string[] {

@@ -74,40 +74,33 @@ test("the identity phase cannot starve the walk", () => {
     "the phase must never outlive the walk clock");
 });
 
-test("the pool is a TAIL stage, and the house IP comes AFTER it", () => {
-  // The regression this pins: the pool sat in the pre-walk phase and stole two thirds
-  // of the walk clock for a 4s identity, making the lane worse than no pool at all.
+test("the ladder is WARP -> free pool -> walk -> house -> paid pool", () => {
+  // The regression these pin: the PAID pool sat in the pre-walk phase and stole two thirds
+  // of the walk clock for a 4s identity, making the lane worse than no pool at all. The
+  // free tier is a different cost class (nothing per request), so it moved back in front.
   const phase = egress.slice(
     egress.indexOf("const identityDeadline"),
     egress.indexOf("// The FIRST candidate goes alone"),
   );
-  assert.ok(!/proxyAttempt/.test(phase),
-    "the pre-walk phase must not call the pool - it is the slow identity that caused the regression");
   assert.match(phase, /warpAttempt/,
-    "WARP is the only pre-walk identity: cheap (~2.4s) and no Vercel FOT");
+    "WARP is the first rung: cheap (~2.4s) and no Vercel FOT");
+  assert.match(phase, /proxyAttempt\(targetUrl, init, u, model, identityBudget\(\), "free"\)/,
+    "the FREE tier is the second rung: costs nothing, so its latency is the only risk");
+  assert.ok(!/"paid"/.test(phase),
+    "the PAID tier must never run in front of the walk");
 
-  // And it must be reachable at the tail, on the tail's own clock, so a spent walk
-  // still leaves the pool a chance to answer.
+  // Tail: house IP first, then the paid pool with whatever clock is left.
   const tail = egress.slice(egress.indexOf("const tailDeadline"));
-  assert.match(tail, /proxyAttempt\(targetUrl, init, u, model, poolLeft\(\)\)/,
-    "the tail must give the pool the tail remainder minus the house reserve");
+  const houseAt = tail.indexOf("const direct = await fetchBounded");
+  const paidAt = tail.indexOf('proxyAttempt(targetUrl, init, u, model, tailLeft(), "paid")');
+  assert.ok(houseAt > 0, "the tail must still ask the house IP");
+  assert.ok(paidAt > houseAt, "the PAID pool is the last rung, after the house IP");
   assert.match(egress, /const TAIL_BUDGET_MS = envMs\("BANSOS_TAIL_BUDGET_MS", 20_000\);/,
-    "the tail budget must fund the pool plus a house-IP turn");
-  assert.ok(!/proxyAttempt\(targetUrl, init, u, model, identityBudget\(\)\)/.test(egress),
-    "the pool must never draw on the identity clock again");
-
-  // ORDER: the pool is asked BEFORE the house fetch. The house address is the identity
-  // that must never be burned, so it is the LAST resort; a metered or borrowed exit is
-  // cheaper to spend than it.
-  const poolAt = tail.indexOf("proxyAttempt(targetUrl, init, u, model, poolLeft())");
-  const houseAt = tail.indexOf("await fetchBounded(targetUrl, init,");
-  assert.ok(poolAt > 0 && houseAt > 0, "both tail stages must exist");
-  assert.ok(poolAt < houseAt,
-    "the pool must be asked before the house IP, so the house address is the final resort");
-  // And the pool must be unable to spend the clock the house needs.
-  assert.match(egress, /const poolLeft = \(\): number => Math\.max\(0, tailLeft\(\) - HOUSE_RESERVE_MS\);/,
-    "the pool must be capped so the house IP always has its budget left");
+    "the tail budget must fund a house turn plus a paid exit");
+  assert.ok(!/proxyAttempt\(targetUrl, init, u, model, identityBudget\(\), "paid"\)/.test(egress),
+    "the paid pool must never draw on the identity clock");
 });
+
 
 test("a refusal penalises the exit and continues", () => {
   assert.match(egress, /await res\.body\?\.cancel\(\);\n\s*noteProxyFailed\(proxy, "refusal"\);/,

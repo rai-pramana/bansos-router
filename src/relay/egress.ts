@@ -16,6 +16,7 @@ import {
 } from "./warp.js";
 import {
   allProxies,
+  freeProxyCount,
   isFreeProxy,
   noteProxyFailed,
   noteProxyServed,
@@ -461,6 +462,10 @@ async function warpAttempt(
   u: URL,
   model: string | undefined,
   budgetMs: number = FAILED_WALK_DEADLINE_MS,
+  // A spent WARP IP is worth a fresh registration only where the upstream counts per
+  // ADDRESS. On a shared-counter target (zen) a new IP gets the same 429, so rotating
+  // there burns a registration to learn nothing.
+  rotateOnSpent = true,
 ): Promise<Response | null> {
   if (!(await warpAvailable())) return null;
   // A NON-STREAMING answer sends its headers only with the last token, so a budget
@@ -511,6 +516,8 @@ async function warpAttempt(
     return null;
   }
 
+  if (!rotateOnSpent) return null;
+
   // This WARP IP is spent for this row: start a fresh registration BEHIND the
   // request and get out of the way.
   //
@@ -547,6 +554,11 @@ async function proxyAttempt(
   u: URL,
   model: string | undefined,
   budgetMs: number = FAILED_WALK_DEADLINE_MS,
+  // Which rung of the ladder this is. The free tier is asked BEFORE the relay walk and
+  // the paid tier only after the house IP, so one function serves both rungs; without the
+  // filter the pre-walk call would spend money and the tail call would repeat the free
+  // exits it already tried.
+  tier: "all" | "free" | "paid" = "all",
 ): Promise<Response | null> {
   // A zero/negative budget means the pre-walk clock is spent: ask nobody rather
   // than fetch with an already-expired signal (which would look like a transport
@@ -573,7 +585,13 @@ async function proxyAttempt(
     let left = available;
     // Free exits first, exactly as the ladder orders them - but each one is only taken
     // when the remaining clock can actually cover its tier's measured answer time.
-    for (const p of pickProxies(Math.min(PROXY_EXITS_PER_ATTEMPT * 2, allProxies().length))) {
+    // pickProxies already orders free-first; the tier filter chooses WHICH rung this call
+    // is funding. Asking for more candidates than exits-per-attempt keeps the limit
+    // honest after filtering (a paid-only call would otherwise receive the free heads and
+    // discard them all).
+    const tierOk = (p: string): boolean =>
+      tier === "all" ? true : tier === "free" ? isFreeProxy(p) : !isFreeProxy(p);
+    for (const p of pickProxies(allProxies().length).filter(tierOk)) {
       if (chosen.length >= want) break;
       const need = isFreeProxy(p) ? FREE_PROXY_MIN_EXIT_MS : PROXY_MIN_EXIT_MS;
       if (left < need) continue;
@@ -1266,6 +1284,46 @@ function rankFile(): string {
 }
 const RANK_MAX_AGE_MS = 30 * 60_000;
 let _rankCache: { key: string; urls: string[] } | null = null;
+
+// ── Identity cooldowns
+//
+// The ladder is now the SAME for every provider: WARP -> free pool -> relay walk ->
+// house IP -> paid pool. Uniformity has one cost the per-target gating used to avoid:
+// a single-identity rung that is spent answers 429 on every request, and asking it each
+// time pays its latency for a verdict we already know.
+//
+// WARP is the case that matters (zen's bucket is global, so WARP is refused there for
+// hours at a time). A refusal marks the identity spent for this (origin, model) row and
+// the rung is skipped until the cooldown passes, which keeps "WARP first" honest without
+// turning it into "WARP first, then wait, every single request".
+const IDENTITY_SPENT_MS = 60_000;
+const _identitySpent = new Map<string, number>();
+function identityKey(kind: string, origin: string, model?: string): string {
+  return `${kind}|${origin}|${model ?? ""}`;
+}
+function identitySpent(kind: string, origin: string, model?: string): boolean {
+  const key = identityKey(kind, origin, model);
+  const until = _identitySpent.get(key);
+  if (until === undefined) return false;
+  if (until <= Date.now()) {
+    _identitySpent.delete(key);
+    return false;
+  }
+  return true;
+}
+function markIdentitySpent(kind: string, origin: string, model?: string): void {
+  _identitySpent.set(identityKey(kind, origin, model), Date.now() + IDENTITY_SPENT_MS);
+}
+
+// Targets whose upstream counter is shared across addresses: a residential exit there is
+// pure cost (the request spends bandwidth to receive the same 429 the house IP got).
+// Measured 2026-11-20 on zen: six residential ASes, one counter. The ladder keeps its
+// shape for these targets - only the PAID rung is skipped, because it is the one that
+// costs money.
+const SHARED_POOL_TARGETS = new Set<string>([
+  "https://opencode.ai",
+  "https://dev.opencode.ai",
+]);
 
 function rankedRelays(): string[] {
   try {
@@ -2172,11 +2230,32 @@ export async function relayFetch(
   const identityDeadline = Math.min(failDeadline, Date.now() + IDENTITY_PHASE_MS);
   const identityBudget = (): number => Math.max(0, identityDeadline - Date.now());
 
+  // ── The ladder, identical for every provider ────────────────────────────────
+  // WARP -> free pool -> relay walk -> house IP -> paid pool.
+  //
+  // It used to fork on the target class: zen skipped WARP and the pool entirely, the
+  // per-address gateways got everything. The asymmetry was justified per target but left
+  // no single answer to "what is my identity order", and it made a rung that WAS usable
+  // on the other class unreachable (WARP healthy while zen walked 160 relays). One ladder
+  // now, with per-identity "spent" cooldowns so a rung that has nothing for today's row
+  // costs one refusal per minute instead of one per request.
   let warpTried = false;
-  if (IP_BUCKET_TARGETS.has(u.origin) && egressOrder() === "warp-first") {
+  if (egressOrder() === "warp-first" && !identitySpent("warp", u.origin, model)) {
     warpTried = true;
-    const viaWarp = await warpAttempt(targetUrl, init, u, model, identityBudget());
+    const viaWarp = await warpAttempt(targetUrl, init, u, model, identityBudget(),
+      !SHARED_POOL_TARGETS.has(u.origin));
     if (viaWarp) return viaWarp;
+    // Refused (429) or transport-failed: remember it for this row so the next requests
+    // walk straight to the free pool. `warpAttempt` returns null only for those two.
+    markIdentitySpent("warp", u.origin, model);
+  }
+
+  // Free proxy tier, before the walk: it costs nothing and the list refreshes hourly.
+  // A free exit that is spent carries its own 12s penalty inside the pool, so an
+  // exhausted free tier returns in one cheap check rather than trying each exit again.
+  if (freeProxyCount() > 0 && !pastCeiling() && identityBudget() > FREE_PROXY_MIN_EXIT_MS) {
+    const viaFree = await proxyAttempt(targetUrl, init, u, model, identityBudget(), "free");
+    if (viaFree) return viaFree;
   }
 
   // The FIRST candidate goes alone: on a healthy fleet it is the one that
@@ -2628,24 +2707,12 @@ export async function relayFetch(
     // gateway the house is usually the one that answers - so the pool sat configured and
     // idle. Reserved the other way round, the pool draws on (tail - HOUSE_RESERVE_MS)
     // and the house is guaranteed its budget no matter how long the pool takes.
-    const poolLeft = (): number => Math.max(0, tailLeft() - HOUSE_RESERVE_MS);
-    try {
-      // The free tier and the paid pool, in that order (see pickProxies: paid-first
-      // WITHIN the pool, free tier first in the LADDER - the free exits are replenished
-      // hourly and cost nothing, the paid ones cost money per request).
-      //
-      // Its own budget, for the same reason the house fetch has one: spending the walk's
-      // remainder would give it zero after a spent walk, and `fetchBounded` would then
-      // fabricate a 429 without asking. Measured 2026-11-19: 22 of 98 429s were
-      // fabricated that way - a real capacity source reported as a rate limit, which is
-      // exactly the failure this work exists to remove.
-      if (IP_BUCKET_TARGETS.has(u.origin) && !pastCeiling() && poolLeft() > 0) {
-        const viaProxy = await proxyAttempt(targetUrl, init, u, model, poolLeft());
-        if (viaProxy) return viaProxy;
-      }
-    } catch {
-      /* the pool threw: the house IP below is still worth asking */
-    }
+    // The HOUSE IP comes before the paid pool now: the ladder is
+    // WARP -> free pool -> relay walk -> house -> paid pool, so the machine's own
+    // address (free, ~1.8s, no meter, no FOT) is asked before an exit that costs money.
+    // The budget reserve survives the flip, pointing the other way: the house draws
+    // first and the paid rung only receives what is genuinely left, so a slow exit can
+    // never starve the cheapest identity in the tail.
 
     try {
       // The fallback gets its OWN budget, not what is left of the walk.
@@ -2679,10 +2746,17 @@ export async function relayFetch(
       /* transport failure on the direct path: keep the relay's answer */
     }
 
-    // The pool already ran ABOVE, before the house IP: it is the cheaper identity in
-    // every sense that matters (free tier costs nothing, paid costs one request) and the
-    // house address is the one that must never be burned. Nothing is left to try here -
-    // the WARP fallback below is a different identity and still runs.
+    // Paid pool, the LAST rung: reached only when the walk, the free tier and the house
+    // IP all refused. Skipped on shared-counter targets (zen), where an exit would spend
+    // bandwidth to receive the same 429 the house IP just got.
+    try {
+      if (!SHARED_POOL_TARGETS.has(u.origin) && !pastCeiling() && tailLeft() > 0) {
+        const viaPaid = await proxyAttempt(targetUrl, init, u, model, tailLeft(), "paid");
+        if (viaPaid) return viaPaid;
+      }
+    } catch {
+      /* the paid pool threw: hand back the upstream's own refusal below */
+    }
   }
   // The post-walk fallback only when the order is relay-first. With warp-first the
   // identity was already tried above, and repeating it would pay the same 429 twice.

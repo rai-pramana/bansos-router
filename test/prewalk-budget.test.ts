@@ -9,7 +9,10 @@
  * while a relay answers in ~1.9s, so funding it here stole the budget from the faster
  * path (13/16 with the pool pre-walk vs 16/16 without it).
  *
- * These tests pin the current shape: one clock, WARP only, pool at the tail.
+ * Current shape (2026-11-21): ONE ladder for every provider - WARP -> FREE pool ->
+ * walk -> house IP -> PAID pool. The free tier may draw on the identity clock because it
+ * costs nothing and answers in ~5.6s; the PAID tier may not, because it is the slow,
+ * metered identity that caused the 13/16 regression when it lived here.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -29,11 +32,13 @@ test("the pre-walk clock is capped so the walk keeps a share", () => {
     `a pre-walk WARP attempt must use the shared budget, saw ${JSON.stringify(warpCall)}`);
 });
 
-test("the pool is NOT a pre-walk identity", () => {
+test("the PAID pool is not a pre-walk identity; the FREE tier is", () => {
   const phase = src.slice(src.indexOf("const identityDeadline"), src.indexOf("// The FIRST candidate goes alone"));
-  assert.ok(!/proxyAttempt/.test(phase),
-    "the pool must not run in front of the walk - measured 13/16 with it there vs 16/16 without");
-  assert.ok(/warpAttempt/.test(phase), "WARP is the phase's only identity");
+  assert.ok(/warpAttempt/.test(phase), "WARP is the first rung of the ladder");
+  assert.match(phase, /proxyAttempt\(targetUrl, init, u, model, identityBudget\(\), "free"\)/,
+    "the FREE tier is the second rung: it costs nothing, so it may use the identity clock");
+  assert.ok(!/proxyAttempt\([^)]*identityBudget\(\), "paid"\)/.test(phase),
+    "the PAID tier must never run in front of the walk - measured 13/16 with it there vs 16/16 without");
 });
 
 test("the tail pool refuses an expired budget instead of striking the exit", () => {
@@ -45,16 +50,16 @@ test("the tail pool refuses an expired budget instead of striking the exit", () 
     "the tail must have its own single deadline");
   assert.match(src, /const tailLeft = \(\): number => Math\.max\(0, tailDeadline - Date\.now\(\)\);/,
     "the tail remainder must be derived from that one deadline");
-  assert.match(src, /proxyAttempt\(targetUrl, init, u, model, poolLeft\(\)\)/,
-    "the pool must draw the tail remainder minus the house reserve, not a second budget");
+  assert.match(src, /proxyAttempt\(targetUrl, init, u, model, tailLeft\(\), "paid"\)/,
+    "the PAID pool draws the tail remainder and is the last rung");
   assert.ok(!/proxyAttempt\(targetUrl, init, u, model, PROXY_TAIL_BUDGET_MS\)/.test(src),
     "a second tail budget would let a doomed request pay 20s + 12s after the walk");
-  // The reserve now protects the OTHER end: the pool runs first, so the house IP is the
-  // one that must be guaranteed its budget.
-  assert.match(src, /const poolLeft = \(\): number => Math\.max\(0, tailLeft\(\) - HOUSE_RESERVE_MS\);/,
-    "the pool must be capped so the house IP keeps its reserve");
+  // The house now comes FIRST in the tail, so the reserve protects the rung after it:
+  // the paid pool only receives what the house fetch left behind.
   assert.match(src, /Math\.min\(FALLBACK_BUDGET_MS, Math\.max\(HOUSE_RESERVE_MS, tailLeft\(\)\)\)/,
     "the house fetch must take the tail remainder, floored at its reserve");
+  assert.ok(!/poolLeft\(\)/.test(src),
+    "the old pool-first reserve is gone: the house is asked before the paid pool");
 });
 
 test("the tail is reachable on a per-IP gateway, not only on a long quota", () => {
