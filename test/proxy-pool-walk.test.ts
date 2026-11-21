@@ -185,8 +185,13 @@ test("the family interleave cannot drag a busy address back in front", () => {
   // partition intact.
   assert.match(egress, /const rotIdle = rotated\.filter\(\(u\) => idleSet\.has\(u\)\);/,
     "idle candidates are interleaved among themselves");
-  assert.match(egress, /return interleaveByFamily\(rotIdle\)\.concat\(interleaveByFamily\(rotBusy\)\);/,
+  assert.match(egress, /const ordered = interleaveByFamily\(rotIdle\)\.concat\(interleaveByFamily\(rotBusy\)\);/,
     "idle family-round-robin must come entirely before the busy one");
+  // The family round-robin is no longer the last word: a family that already
+  // answered for this model is demoted, and that must happen AFTER the two-pass
+  // interleave so it cannot undo the idle/busy partition.
+  assert.match(egress, /return demoteSpentFamilies\(ordered, spent\);/,
+    "spent families are demoted last, on top of the interleave");
 });
 
 /**

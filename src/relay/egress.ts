@@ -233,6 +233,41 @@ const IP_BUCKET_WALK_ALTERNATES = 4;
 // per-candidate decision ("is this address worth a big upload?"), where a few
 // refusals are already evidence and being wrong costs one round trip.
 const PROBE_EVIDENCE_BAR = 3;
+// Only a body worth uploading makes a room-check worth paying: below this the
+// refused upload costs less than the probe's own round trip (measured 2026-11-21:
+// a 2 KB body refused in 0.6-1.2s, while a probe costs 1.5-3.5s).
+const PROBE_MIN_UPLOAD_BYTES = 64_000;
+/**
+ * Ceiling for ONE candidate attempt inside the walk.
+ *
+ * The first candidate used to run on the whole remaining walk budget (8s), so a
+ * single hung or cold relay could spend the entire clock before any other address
+ * was tried. Measured 2026-11-21: the first candidate answered 429 after 4.5s while
+ * fourteen other candidates were still queued behind it, and the request ended at
+ * 9.3s.
+ *
+ * 3s is above a healthy zen answer (1.4-3.6s p50, so a slow-but-real answer still
+ * fits) and far above a refusal (~0.6-1.2s), so it only bites the pathological case.
+ */
+const PER_CANDIDATE_CEILING_MS = 3_000;
+
+/**
+ * Is a cheap room-check worth paying before the real body?
+ *
+ * Three conditions, all necessary:
+ *  - the target meters per request and has already refused this row (else the
+ *    first attempt is the cheapest way to find out);
+ *  - the body is big enough that a refusal costs more than the probe's round trip
+ *    (a 2 KB refusal costs ~0.05s; the probe costs 1.5-3.5s);
+ *  - the walk is not on the single-attempt stream path.
+ *
+ * Exported so the rule is testable without a network: the size half was missing
+ * until 2026-11-21, when 8-token requests paid probe + real on every call and
+ * answered in 9.1-11.0s against a 0.6-1.2s direct answer.
+ */
+export function probeIsWorthIt(uploadBytes: number, rejected: number, probeTarget: boolean): boolean {
+  return probeTarget && uploadBytes >= PROBE_MIN_UPLOAD_BYTES && rejected >= PROBE_EVIDENCE_BAR;
+}
 
 // Wall-clock ceiling for a walk that has already failed once.
 //
@@ -1599,7 +1634,11 @@ function relayCandidates(state: RelayState, now: number, target?: URL, model?: s
     const idleSet = new Set(idle);
     const rotIdle = rotated.filter((u) => idleSet.has(u));
     const rotBusy = rotated.filter((u) => !idleSet.has(u));
-    return interleaveByFamily(rotIdle).concat(interleaveByFamily(rotBusy));
+    const ordered = interleaveByFamily(rotIdle).concat(interleaveByFamily(rotBusy));
+    // A family that already answered 429 for this model goes last: its siblings
+    // share the upstream egress and are refusals the walk was paying one by one.
+    const spent = target ? [...quotaSpentAddresses(target, model)] : [];
+    return demoteSpentFamilies(ordered, spent);
   }
   return free;
 }
@@ -1636,6 +1675,41 @@ export function interleaveByFamily(urls: string[]): string[] {
     }
   }
   return out;
+}
+
+/**
+ * Move the candidates of an already-spent FAMILY behind the fresh ones.
+ *
+ * `penalized()` drops the addresses that answered 429 for this (deployment,
+ * model), but one address answering does not remove its siblings: the 161 Vercel
+ * relays present ONE upstream egress, so the next Vercel candidate is a
+ * guaranteed refusal that costs a round-trip before the walk reaches a family
+ * that still has room.
+ *
+ * Measured 2026-11-21 on a spent model: the walk paid 6-7 refusals per request,
+ * so the SAME request took 9.1-11.0s on five consecutive calls and never
+ * converged, while the head of a fresh family answered in 1.4s.
+ *
+ * A DEMOTION, not a skip. The family skip stays off for zen on purpose (there the
+ * shared bucket behaves like a throttle window, and a relay refusing now may
+ * serve a minute later), so the tail keeps every candidate reachable - this only
+ * stops paying six refusals before trying them.
+ *
+ * `bar` is 3 distinct spent addresses, so one throttled relay cannot demote a
+ * whole family on its own.
+ */
+export function demoteSpentFamilies(urls: string[], spent: Iterable<string>, bar = 3): string[] {
+  if (urls.length < 2) return urls;
+  const per = new Map<string, number>();
+  for (const u of spent) {
+    const f = relayFamily(u);
+    per.set(f, (per.get(f) ?? 0) + 1);
+  }
+  if (per.size === 0) return urls;
+  const fresh: string[] = [];
+  const tail: string[] = [];
+  for (const u of urls) ((per.get(relayFamily(u)) ?? 0) >= bar ? tail : fresh).push(u);
+  return tail.length === 0 ? urls : fresh.concat(tail);
 }
 
 // The model id in a request body, when the body is a JSON string.
@@ -1948,6 +2022,12 @@ export async function relayFetch(
   // preferred relay. Kept in one place so the sequential attempt and the raced
   // attempts cannot drift apart.
   const record = (a: Attempt): void => {
+    if (process.env.BANSOS_WALK_TRACE) {
+      // Off unless asked: the walk is on the hot path, and this is a diagnostic for
+      // "the request took 9s and nobody knows why", not a log line for production.
+      // eslint-disable-next-line no-console
+      console.error(`[walk] ${a.kind} ${a.url}${"ms" in a ? ` ${a.ms}ms` : ""}`);
+    }
     if (a.url === state.url && a.kind !== "ok") activeFailed = true;
     if (a.kind === "ok") {
       if (a.url !== state.url) {
@@ -2116,11 +2196,26 @@ export async function relayFetch(
   // vs 2.46s real-only, measured 2026-11-19), so it is only worth paying once refusals
   // have actually been observed for this row.
   //
+  // The UPLOAD SIZE decides too, and that half was missing: the probe only saves the
+  // cost of uploading the body, so on a small body it is pure loss. Measured 2026-11-21
+  // on 8-token requests (~2 KB): the walk paid probe + real on every call and answered
+  // in 9.1-11.0s, while the same upstream answered a 2 KB body in 0.6-1.2s directly.
+  // A 2 KB refusal costs ~0.05s, and the probe round trip costs 1.5-3.5s.
+  //
   // Computed HERE, before the first candidate, because the first candidate used to
   // send the full body unconditionally - on a spent row that is the single most
   // expensive step of the whole request.
-  const probeWorthIt = quotaRejectedCount(u, model) >= PROBE_EVIDENCE_BAR;
-  const probeLabelled = (IP_BUCKET_TARGETS.has(u.origin) || spread) && probeWorthIt;
+  const uploadBytes =
+    typeof init.body === "string"
+      ? init.body.length
+      : init.body instanceof Uint8Array
+        ? init.body.byteLength
+        : 0;
+  const probeLabelled = probeIsWorthIt(
+    uploadBytes,
+    quotaRejectedCount(u, model),
+    IP_BUCKET_TARGETS.has(u.origin) || spread,
+  );
 
   let firstTimer: ReturnType<typeof setTimeout> | undefined;
   // The race cannot cancel its loser, so the loser's work has to be adopted.
@@ -2149,7 +2244,7 @@ export async function relayFetch(
         // candidate + 3.3s house fallback, on a row that is refused in ~0.4s.
         firstTimer = setTimeout(
           () => resolve({ kind: "transport", url: candidates[0]!, timedOut: true }),
-          Math.max(1, remainingWalkBudget()),
+          Math.max(1, Math.min(remainingWalkBudget(), PER_CANDIDATE_CEILING_MS)),
         );
       }),
     ]);
