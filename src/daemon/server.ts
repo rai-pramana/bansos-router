@@ -2671,8 +2671,15 @@ async function runChatForward(
     // the headers land and used to kill the body read at 90s, truncating any long
     // generation (measured: 1000-word answer cut at 90.009s, 383 words, no [DONE]).
     // A controller we disarm on header arrival is the deadline that was intended.
+    //
+    // 180s, not 90s: a NON-STREAMING answer sends no headers until its last token, so
+    // this timer is also the length limit for a long non-stream generation. Measured
+    // 2026-11-21 on kilo: 19 109 tokens took 83.4s direct and 65.2s via WARP, and the
+    // same answer streamed took 101.7s. At 90s the non-stream path was one slow edge
+    // away from cutting a complete answer; at 180s the relay layer's own ceiling is
+    // what decides, and it only guards STARTING a stage.
     const chatCtl = new AbortController();
-    const headersTimer = setTimeout(() => chatCtl.abort(), 90_000);
+    const headersTimer = setTimeout(() => chatCtl.abort(), 180_000);
     const onClientAbort = () => chatCtl.abort();
     if (signal) {
       if (signal.aborted) chatCtl.abort();

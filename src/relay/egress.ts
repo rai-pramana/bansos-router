@@ -355,14 +355,26 @@ const HOUSE_RESERVE_MS = envMs("BANSOS_HOUSE_RESERVE_MS", 5_000);
  *
  * Each stage has its own budget (walk 8s, each WARP attempt 8s, each fallback 20s) and
  * there are four WARP call sites plus three fallbacks, so the theoretical worst case is
- * ~64s even though no single stage is wrong. Measured 2026-11-19 over two hours: the
- * worst FAILED request was 17.2s, so this ceiling does not change observed behaviour -
- * it exists so that a pathological combination cannot turn into a minute-long hang.
+ * ~64s even though no single stage is wrong.
  *
- * When the ceiling is reached the caller keeps the last real answer it has, which is an
- * upstream refusal rather than an invented one.
+ * It bounds STARTING a new stage, not the length of an answer. That distinction is
+ * the whole point of this constant: a NON-STREAMING generation does not return its
+ * headers until the last token is written, so a healthy upstream producing a long
+ * answer looks identical to a hung one. Measured 2026-11-21 on kilo
+ * `baidu/ernie-5.5-flash-preview:free`, same prompt:
+ *
+ *   max_tokens 3 000 -> 47.1s  3 000 tokens  finish=length   (survived)
+ *   max_tokens 6 000 -> 48.0s  502 at the ceiling            (cut)
+ *   max_tokens 32 000, direct -> 83.4s  19 109 tokens  finish=stop  (complete)
+ *   max_tokens 32 000, via WARP -> 65.2s  14 797 tokens  finish=stop (complete)
+ *   max_tokens 32 000, STREAM  -> 101.7s  80 752 chars   [DONE]      (complete)
+ *
+ * The stream path was always safe (headers land immediately, so the deadline is
+ * disarmed). Non-stream answers were being thrown away at 45s. Raised to cover a
+ * real long generation; the per-stage budgets still stop a dead walk in ~8s, which
+ * is what this ceiling was actually built to guard.
  */
-const REQUEST_CEILING_MS = envMs("BANSOS_REQUEST_CEILING_MS", 45_000);
+const REQUEST_CEILING_MS = envMs("BANSOS_REQUEST_CEILING_MS", 180_000);
 
 /**
  * Try the request through the WARP egress, and rotate its identity if that IP is

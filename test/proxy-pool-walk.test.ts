@@ -291,3 +291,44 @@ test("reasoning_effort is advertised when the upstream supports it", () => {
   assert.match(kilo, /supportsReasoningEffort: m\.supported_parameters\?\.includes\("reasoning_effort"\)/,
     "the flag must follow the upstream's supported_parameters");
 });
+
+/**
+ * A long answer is not a hung request.
+ *
+ * A NON-STREAMING generation sends no response headers until its final token, so a
+ * healthy upstream writing a long answer is indistinguishable from a dead one at the
+ * header deadline. Two ceilings used to cut real answers:
+ *
+ *   REQUEST_CEILING_MS = 45 000   -> max_tokens 6 000 returned 502 at 48.0s
+ *   chatCtl headers    = 90 000   -> one slow edge away from cutting 83.4s answers
+ *
+ * Measured 2026-11-21, kilo `baidu/ernie-5.5-flash-preview:free`, same prompt:
+ *   3 000 tokens -> 47.1s finish=length   (survived, just under the ceiling)
+ *   6 000 tokens -> 48.0s 502             (cut at the ceiling)
+ *   19 109 tokens direct -> 83.4s finish=stop   (complete)
+ *   14 797 tokens WARP   -> 65.2s finish=stop   (complete)
+ *   32 000 tokens STREAM -> 101.7s [DONE]       (complete, always safe)
+ *
+ * The per-stage budgets (walk 8s) still stop a dead walk; that is what the ceiling
+ * was built to guard, and it still does.
+ */
+test("the request ceiling covers a real long generation, not just a dead walk", () => {
+  const ceiling = egress.match(/const REQUEST_CEILING_MS = envMs\("BANSOS_REQUEST_CEILING_MS", ([\d_]+)\)/);
+  assert.ok(ceiling, "the ceiling must stay env-tunable");
+  const ms = Number(ceiling[1]!.replace(/_/g, ""));
+  assert.ok(ms >= 120_000,
+    `the ceiling must clear a real non-stream generation (83.4s measured, one slow edge above it); got ${ms}ms`);
+  // The guard it was built for must survive the raise.
+  assert.match(egress, /const pastCeiling = \(\): boolean =>/,
+    "the ceiling still guards STARTING a stage");
+  assert.match(egress, /const FAILED_WALK_DEADLINE_MS = envMs\("BANSOS_WALK_DEADLINE_MS", 8_000\)/,
+    "a dead walk is still stopped by its own 8s budget");
+});
+
+test("the daemon's header deadline clears the same generation", () => {
+  const headerTimer = server.match(/const headersTimer = setTimeout\(\(\) => chatCtl\.abort\(\), ([\d_]+)\)/);
+  assert.ok(headerTimer, "the header deadline must exist");
+  const ms = Number(headerTimer[1]!.replace(/_/g, ""));
+  assert.ok(ms >= 120_000,
+    `a non-stream answer returns no headers until its last token, so this timer IS its length limit; got ${ms}ms for an 83.4s answer`);
+});
