@@ -253,3 +253,41 @@ test("the non-stream rescue fires on null content, not just empty string", () =>
   assert.match(guard, /!msg\?\.tool_calls\?\.length/,
     "a tool call is an answer and must never be replaced by reasoning text");
 });
+
+/**
+ * A published ceiling is a promise about what the caller will receive.
+ *
+ * Kilo ids that are not pinned used to be published with a flat `maxTokens: 10_000`,
+ * and the daemon clamps every caller to `model.maxTokens`. So a caller asking for
+ * 32 000 silently got 10 000 and an answer cut at `finish_reason: length` — while the
+ * upstream was willing to finish it. Measured 2026-11-21, same prompt, direct:
+ *
+ *   max_tokens 10 000 -> 43.7s  10 000 tokens out  finish=length  (CUT)
+ *   max_tokens 32 000 -> 83.4s  19 109 tokens out  finish=stop    (complete)
+ */
+test("the published ceiling follows the upstream's own, not a flat 10k", () => {
+  const kilo = fs.readFileSync(
+    path.join(import.meta.dirname, "..", "src", "upstreams", "kilo.ts"), "utf8");
+  assert.match(kilo, /top_provider\?\.max_completion_tokens/,
+    "the live catalog's stated ceiling must be read");
+  assert.match(kilo, /const KILO_MAX_OUTPUT_CEILING = 65_536;/,
+    "a stated ceiling still needs a cap, or one request holds a lane for hours");
+  assert.match(kilo, /Math\.min\(stated, KILO_MAX_OUTPUT_CEILING\)/,
+    "the published value must be the smaller of the two");
+  // Both branches matter: a pinned id and a live-only id.
+  const uses = kilo.match(/maxTokens: kiloMaxOutput\(m\)/g) ?? [];
+  assert.equal(uses.length, 2,
+    "both the pinned and the live-only branch must use the upstream ceiling");
+  assert.doesNotMatch(kilo, /maxTokens: 10_000,\n\s*input,/,
+    "the flat 10k must not come back in the live-only branch");
+});
+
+test("reasoning_effort is advertised when the upstream supports it", () => {
+  const kilo = fs.readFileSync(
+    path.join(import.meta.dirname, "..", "src", "upstreams", "kilo.ts"), "utf8");
+  // It was hardcoded false while `reasoning_effort` was measured working on this
+  // very model (high ~2.9s vs low ~1.6s), which also excluded these ids from
+  // failover candidates that DO support it.
+  assert.match(kilo, /supportsReasoningEffort: m\.supported_parameters\?\.includes\("reasoning_effort"\)/,
+    "the flag must follow the upstream's supported_parameters");
+});
