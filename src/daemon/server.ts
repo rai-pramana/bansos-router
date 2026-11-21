@@ -270,6 +270,8 @@ const API_EXACT_PATHS = new Set([
   "/healthz/",
   "/bansos/status",
   "/bansos/status/",
+  "/bansos/parks",
+  "/bansos/parks/",
   "/bansos/refresh",
   "/bansos/refresh/",
   "/bansos/adapters",
@@ -3871,6 +3873,26 @@ export function createServer(opts: ServerOptions): http.Server {
         ...(update ? { update } : {}),
       };
       sendJson(res, 200, payload);
+      return;
+    }
+
+    if (url === "/bansos/parks") {
+      // Why a model is refusing, without tailing journald.
+      //
+      // The parks live in the catalog and were previously readable only one id at a
+      // time, or reconstructed from log lines. Measured 2026-11-21: the lane looked
+      // broken while exactly one `de*` row was spent, and nothing outside the process
+      // could say which.
+      const parks = catalog.parkedModels();
+      sendJson(res, 200, {
+        status: "ok",
+        count: parks.length,
+        models: catalog.servableModels.length,
+        // How many published models are open for business, so a caller can tell
+        // "one row is spent" from "the lane is down" at a glance.
+        usable: Math.max(0, catalog.servableModels.length - parks.length),
+        parks,
+      });
       return;
     }
 

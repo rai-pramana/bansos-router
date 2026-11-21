@@ -9,8 +9,18 @@ import { expandHome, parseJsonc } from "./write";
 import { checkUpdate, updateNotice } from "../update";
 import { autostartStatus } from "./autostart";
 
-export async function runDoctor(_argv: string[]): Promise<number> {
+export async function runDoctor(argv: string[] = []): Promise<number> {
   const base = `http://${effectiveBind()}:${effectivePort()}`;
+
+  // `--lanes` answers one question only: is traffic working RIGHT NOW.
+  //
+  // The setup checks below are about how the daemon was installed, which is stable and
+  // rarely the reason a request failed. Every real incident in this lane was a runtime
+  // one - a spent model row, a dead tunnel, a walk that burned its clock - and the only
+  // way to see it was to tail journald and reconstruct it by hand. A single command that
+  // states the live picture is worth more than another install check.
+  if (argv.includes("--lanes") || argv.includes("--live")) return laneReport(base);
+
   let failures = 0;
 
   // 1. daemon reachable?
@@ -27,6 +37,23 @@ export async function runDoctor(_argv: string[]): Promise<number> {
     console.error(`✗ daemon      not reachable at ${base}`);
     console.error(`  fix: run "bansos start" (or "bansosd") in another terminal`);
     failures++;
+  }
+
+  // One line of the LIVE picture, so the default run is not blind to a spent row.
+  //
+  // A parked row is normal on a free tier and is reported with "·" (informational), not
+  // as a failure: making it an error would leave doctor permanently red and train the
+  // operator to ignore it. Only "every model parked" is a real failure.
+  const parks = await getJson<{ count: number; models: number; usable: number }>(`${base}/bansos/parks`, 2000);
+  if (parks) {
+    if (parks.usable === 0) {
+      console.error(`✗ lanes       every published model is parked (${parks.models}) - run "bansos doctor --lanes"`);
+      failures++;
+    } else if (parks.count > 0) {
+      console.log(`· lanes       ${parks.count} of ${parks.models} models parked, ${parks.usable} usable (bansos doctor --lanes)`);
+    } else {
+      console.log(`· lanes       no model parked (bansos doctor --lanes)`);
+    }
   }
 
   const warnings = loadConfigWarnings();
@@ -181,4 +208,168 @@ function hasKeys(content: string, keys: string[]): boolean {
   } catch {
     return false;
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// Live lane report
+// ---------------------------------------------------------------------------
+
+type ParkRow = {
+  model: string;
+  remainingMs: number;
+  until: string;
+  kind: string;
+  status?: number;
+  message?: string;
+};
+
+type EventRow = {
+  model?: string;
+  status?: string;
+  durationMs?: number;
+  relay?: string;
+  upstream?: string;
+  timestamp?: number;
+};
+
+// The egress that carried the request. `relay` is set to the literal "warp" or
+// "proxy-free" by the relay layer, empty for the house IP, and a URL for the fleet.
+function laneSource(e: EventRow): string {
+  const r = e.relay ?? "";
+  if (r === "warp") return "warp";
+  if (r === "proxy-free") return "proxy-free";
+  if (!r) return "house";
+  return "relay";
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] ?? 0;
+}
+
+function humanMs(ms: number): string {
+  if (ms >= 3_600_000) return `${(ms / 3_600_000).toFixed(1)}h`;
+  if (ms >= 60_000) return `${Math.round(ms / 60_000)}m`;
+  if (ms >= 1_000) return `${(ms / 1_000).toFixed(1)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+// Local wall clock, because the operator compares it to "now", not to UTC.
+function clockOf(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+async function getJson<T>(url: string, ms = 4000): Promise<T | null> {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(ms) });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Is the lane actually serving?
+ *
+ * Prints, in order: what is parked and until when, how the recent traffic split by
+ * egress, and the worst of the recent failures. Ends with a single verdict line so it
+ * can be read by a human or grepped by a script.
+ *
+ * Exit codes: 0 healthy or degraded-but-serving, 1 nothing usable, 2 daemon down.
+ * Degraded is deliberately an exit 0: a parked row is normal operation on a free tier,
+ * and a monitor that pages on it would train the operator to ignore the alarm.
+ */
+export async function laneReport(base: string): Promise<number> {
+  const [health, parks, events] = await Promise.all([
+    getJson<{ modelCount?: number; uptimeSeconds?: number; relay?: { enabled: boolean; url: string } }>(`${base}/healthz`, 2000),
+    getJson<{ count: number; models: number; usable: number; parks: ParkRow[] }>(`${base}/bansos/parks`),
+    getJson<{ events: EventRow[] }>(`${base}/bansos/events?limit=100`),
+  ]);
+
+  if (!health) {
+    console.error(`✗ lanes       daemon not reachable at ${base}`);
+    console.error(`  fix: run "bansos start" (or "bansosd") in another terminal`);
+    return 2;
+  }
+
+  const published = parks?.models ?? health.modelCount ?? 0;
+  const rows = parks?.parks ?? [];
+  const usable = parks ? parks.usable : published;
+
+  console.log(`lanes         ${published} models published, ${usable} usable, up ${humanMs((health.uptimeSeconds ?? 0) * 1000)}`);
+
+  // Parks: the single most useful fact. A spent daily row is why a model "does not
+  // exist" from the caller's side, and it is invisible without this.
+  if (rows.length === 0) {
+    console.log(`· parks       none`);
+  } else {
+    console.log(`· parks       ${rows.length} (kind "quota" = daily row, will refill)`);
+    for (const p of rows.slice(0, 12)) {
+      const why = p.message ? p.message.replace(/\s+/g, " ").slice(0, 58) : p.kind;
+      console.log(`    ${p.model.padEnd(40)} ${humanMs(p.remainingMs).padStart(6)} left (until ${clockOf(p.until)})  ${why}`);
+    }
+    if (rows.length > 12) console.log(`    ... and ${rows.length - 12} more`);
+  }
+
+  // Traffic: split by egress, because "which path is failing" is the next question and
+  // an aggregate error rate cannot answer it.
+  const list = events?.events ?? [];
+  if (list.length === 0) {
+    console.log(`· traffic     no events recorded yet`);
+    const verdict = usable === 0 ? "DOWN" : "HEALTHY";
+    console.log(`\nverdict       ${verdict}${usable === 0 ? " - every model is parked" : ""}`);
+    return usable === 0 ? 1 : 0;
+  }
+
+  const bySource = new Map<string, { ok: number; fail: number; ms: number[] }>();
+  for (const e of list) {
+    const key = laneSource(e);
+    const bucket = bySource.get(key) ?? { ok: 0, fail: 0, ms: [] };
+    if (e.status === "ok") {
+      bucket.ok++;
+      if (typeof e.durationMs === "number") bucket.ms.push(e.durationMs);
+    } else {
+      bucket.fail++;
+    }
+    bySource.set(key, bucket);
+  }
+  const okTotal = list.filter((e) => e.status === "ok").length;
+  const failTotal = list.length - okTotal;
+  const rate = (failTotal / list.length) * 100;
+  console.log(`· traffic     ${list.length} recent: ${okTotal} ok, ${failTotal} failed (${rate.toFixed(0)}%)`);
+  for (const [name, b] of [...bySource.entries()].sort((a, c) => c[1].ok + c[1].fail - (a[1].ok + a[1].fail))) {
+    b.ms.sort((x, y) => x - y);
+    const timing = b.ms.length > 0 ? `p50 ${humanMs(percentile(b.ms, 0.5))} p95 ${humanMs(percentile(b.ms, 0.95))}` : "-";
+    console.log(`    ${name.padEnd(12)} ${String(b.ok).padStart(3)} ok ${String(b.fail).padStart(3)} fail   ${timing}`);
+  }
+
+  // The worst failures, newest first: the operator needs the last thing that broke, not
+  // the average of everything.
+  const failures = list.filter((e) => e.status !== "ok").slice(-5).reverse();
+  if (failures.length > 0) {
+    console.log(`· failures    last ${failures.length}`);
+    for (const f of failures) {
+      const when = f.timestamp ? clockOf(new Date(f.timestamp).toISOString()) : "--:--";
+      console.log(`    ${when} ${(f.model ?? "?").padEnd(38)} ${humanMs(f.durationMs ?? 0).padStart(6)} via ${laneSource(f)}`);
+    }
+  }
+
+  // Verdict. A parked row is normal on a free tier and must not read as DOWN.
+  let verdict: string;
+  let code = 0;
+  if (usable === 0) {
+    verdict = "DOWN - every published model is parked";
+    code = 1;
+  } else if (rate >= 50) {
+    verdict = "DEGRADED - most recent requests failed";
+  } else if (rate >= 10 || rows.length > 0) {
+    verdict = `DEGRADED - ${rows.length} parked, ${rate.toFixed(0)}% failed`;
+  } else {
+    verdict = "HEALTHY";
+  }
+  console.log(`\nverdict       ${verdict}`);
+  return code;
 }

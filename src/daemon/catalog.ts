@@ -382,6 +382,49 @@ export class RuntimeCatalog {
   }
 
   /**
+   * Every model parked right now, with why and for how long.
+   *
+   * The daemon could answer "why did this model refuse" one id at a time
+   * (`isCoolingDown`, `parkMessage`), but there was no way to ask "what is parked
+   * right now" — so the only way to learn it was to tail journald and reconstruct the
+   * parks from log lines. Measured 2026-11-21: the whole fleet looked broken while a
+   * single `de*` row was spent, and nothing outside the process could say so.
+   *
+   * Expired entries are dropped on the way out, same rule as `isCoolingDown`: a park
+   * that ran out is not a park, and reporting it would keep the operator chasing a
+   * window that already closed.
+   */
+  parkedModels(now = Date.now()): Array<{
+    model: string;
+    remainingMs: number;
+    until: string;
+    kind: "quota" | "cooldown";
+    status?: number;
+    message?: string;
+  }> {
+    const out: Array<{
+      model: string;
+      remainingMs: number;
+      until: string;
+      kind: "quota" | "cooldown";
+      status?: number;
+      message?: string;
+    }> = [];
+    for (const [id, until] of this.coolUntil) {
+      if (until <= now) continue;
+      const reason = this.parkReason.get(id);
+      out.push({
+        model: id,
+        remainingMs: until - now,
+        until: new Date(until).toISOString(),
+        kind: this.quotaParked.has(id) ? "quota" : "cooldown",
+        ...(reason ? { status: reason.status, message: reason.message } : {}),
+      });
+    }
+    return out.sort((a, b) => a.remainingMs - b.remainingMs);
+  }
+
+  /**
    * Re-park every zen model for a window that survived a restart.
    *
    * The per-model park lives in memory; the refill deadline on disk does not.

@@ -260,11 +260,16 @@ Run "bansos relay" without arguments for the full subcommand list.
   doctor: `bansos doctor - diagnose the local setup
 
 Usage:
-  bansos doctor
+  bansos doctor            setup checks plus a live lane summary line
+  bansos doctor --lanes    only the live picture: parks, traffic by egress, failures
 
 Checks daemon reachability and every harness config file, prints an update
 notice when one exists.
-Exit codes: 0 healthy, 1 any check failed.
+
+--lanes answers "is traffic working right now": what is parked and until when,
+how recent requests split across warp / relay / proxy-free / house, and the last
+failures. A parked model row is normal on a free tier and is not a failure.
+Exit codes: 0 healthy (or degraded but serving), 1 nothing usable, 2 daemon down.
 `,
   usage: `bansos usage - show request usage and token totals
 
