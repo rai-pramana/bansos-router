@@ -178,10 +178,12 @@ export class RuntimeCatalog {
   ): string[] {
     this.bySource.set(upstream.id, upstream);
     const published: string[] = [];
+    const vouched = new Set<string>();
     for (const id of ids) {
       const entry = describe?.(id) ?? this.byId.get(id) ?? this.pins.get(id);
       if (!entry) continue;
       const labeled = `${label}/${id}`;
+      vouched.add(labeled);
       this.byId.set(labeled, {
         ...entry,
         id: labeled,
@@ -189,6 +191,23 @@ export class RuntimeCatalog {
         source: upstream.id as ModelDef["source"],
       });
       published.push(labeled);
+    }
+    // Withdraw labels this call no longer vouches for.
+    //
+    // Adding alone made the catalogue a one-way ratchet: an id the stage starts
+    // REJECTING stayed advertised forever, so a caller could pick a model that is
+    // guaranteed to answer 400. Measured 2026-11-21: `zen-stage/deepseek-v4.1-flash-free`
+    // was still listed in /v1/models and cost 2.2-3.7s per attempt.
+    //
+    // Guarded on a non-empty result: an EMPTY id list means the stage catalogue is not
+    // known yet (cold boot, network down), not that every model was withdrawn — the
+    // seeded-from-disk list covers the normal case, and withdrawing everything on a
+    // failed fetch would take the whole stage lane down.
+    if (published.length > 0) {
+      const prefix = `${label}/`;
+      for (const key of [...this.byId.keys()]) {
+        if (key.startsWith(prefix) && !vouched.has(key)) this.byId.delete(key);
+      }
     }
     return published;
   }

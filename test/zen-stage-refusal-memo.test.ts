@@ -38,3 +38,31 @@ test("the memo expires so a stage deploy is discovered", () => {
     Date.now = realNow;
   }
 });
+
+// A refusal must survive a restart, or the catalogue re-advertises a dead id on every
+// boot and the first caller pays the round trip again. Measured 2026-11-21: the id was
+// listed in /v1/models after each restart and answered 400 in 2.2-3.7s.
+test("a refusal survives a restart", async () => {
+  const first = createZenStage({ baseUrl: "https://dev.opencode.ai" });
+  first.noteRefused("deepseek-v4.1-flash-free");
+  // The write is queued behind a promise chain; let it land.
+  await new Promise((r) => setTimeout(r, 50));
+
+  const second = createZenStage({ baseUrl: "https://dev.opencode.ai" });
+  assert.equal(second.refused("deepseek-v4.1-flash-free"), true,
+    "a fresh process must remember the refusal, so the catalogue stays honest");
+  assert.equal(second.refused("big-pickle"), false, "and only that id");
+});
+
+// The persisted file must not outlive the TTL: a stage deploy that adds support has to
+// be discovered.
+test("a persisted refusal older than the TTL is forgotten on load", async () => {
+  const stage = createZenStage({ baseUrl: "https://dev.opencode.ai" });
+  const file = path.join(process.env.BANSOS_DIR!, "zen-stage-refused.json");
+  fs.writeFileSync(file, JSON.stringify({
+    at: { "mimo-v2.6-flash-free": Date.now() - 7 * 60 * 60_000 },
+  }));
+  const reloaded = createZenStage({ baseUrl: "https://dev.opencode.ai" });
+  assert.equal(reloaded.refused("mimo-v2.6-flash-free"), false,
+    "a 7h-old persisted refusal must be dropped on load");
+});

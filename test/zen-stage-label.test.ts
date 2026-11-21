@@ -110,3 +110,38 @@ test("a caller that keeps its provider prefix still lands on the label", () => {
   const bare = catalog.resolve(`bansos/${BASE}`);
   assert.equal(bare?.source, "zen", "a prefixed bare id stays production");
 });
+
+
+// The catalogue must be able to WITHDRAW a label, not only add one.
+//
+// Measured 2026-11-21: the stage listed `deepseek-v4.1-flash-free` in /zen/v1/models
+// and then rejected every chat call with 400 "The supported API...". The refusal memo
+// stopped the routing from retrying, but the id stayed advertised as
+// `zen-stage/deepseek-v4.1-flash-free` (2.2-3.7s wasted per attempt), because
+// setLabeledModels only ever added entries.
+test("a label withdrawn from the id list stops being advertised", () => {
+  const { catalog, stage } = build();
+  catalog.setLabeledModels("zen-stage", stage, [BASE, "deepseek-v4.1-flash-free"],
+    (id) => model(id));
+  assert.ok(catalog.resolve("zen-stage/deepseek-v4.1-flash-free"),
+    "both are published while the stage vouches for them");
+
+  // The stage refuses one of them, so the handle drops it from ids().
+  const published = catalog.setLabeledModels("zen-stage", stage, [BASE], (id) => model(id));
+  assert.deepEqual(published, [`zen-stage/${BASE}`], "only the vouched id is published");
+  assert.equal(catalog.resolve("zen-stage/deepseek-v4.1-flash-free"), undefined,
+    "a model guaranteed to answer 400 must not stay in the catalogue");
+  assert.ok(catalog.resolve(`zen-stage/${BASE}`), "the vouched id survives");
+  assert.deepEqual(catalog.models.map((m) => m.id).sort(), [BASE, `zen-stage/${BASE}`].sort(),
+    "the withdrawn label is gone from the published list");
+});
+
+// An EMPTY id list is "the stage catalogue is not known yet", not "withdraw everything":
+// a cold boot or a failed fetch must not take the whole stage lane down.
+test("an empty id list withdraws nothing", () => {
+  const { catalog, stage } = build();
+  catalog.setLabeledModels("zen-stage", stage, [BASE], (id) => model(id));
+  catalog.setLabeledModels("zen-stage", stage, [], () => undefined);
+  assert.ok(catalog.resolve(`zen-stage/${BASE}`),
+    "an unknown catalogue keeps the labels it already had");
+});

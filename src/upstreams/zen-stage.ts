@@ -11,6 +11,20 @@ import { BANSOS_DIR, readJson, writeJsonAtomic } from "../daemon/state";
 // an unrelated request forced a refetch.
 const IDS_FILE = path.join(BANSOS_DIR, "zen-stage-ids.json");
 
+// The ids the stage itself REFUSED at the model level, with the instant of the refusal.
+//
+// "It is in the catalogue" is not "it can answer": the stage lists ids it then rejects
+// with a 400 whose body reads "The supported API...". Measured 2026-11-20:
+// `deepseek-v4.1-flash-free` is listed by /zen/v1/models and rejected on every chat
+// call.
+//
+// Persisted, unlike the routing memo below, because the CATALOGUE has to be honest on
+// the first request after a boot. In memory only, every restart re-advertised the dead
+// id and the first caller paid 2.2-3.7s learning the same 400 again. The 6h TTL is the
+// same window either way, so persisting it hides a newly fixed id for no longer than
+// not persisting it did.
+const REFUSED_FILE = path.join(BANSOS_DIR, "zen-stage-refused.json");
+
 // The zen STAGE deployment.
 //
 // opencode.ai runs the same console code on several stages. Upstream
@@ -146,6 +160,25 @@ export function createZenStage(cfg: ZenStageConfig): ZenStageHandle {
   // not about a quota, so it changes when the stage is deployed - not at midnight.
   const REFUSAL_TTL_MS = 6 * 60 * 60_000;
   const refusedAt = new Map<string, number>();
+  const cachedRefusals = readJson<{ at?: Record<string, number> }>(REFUSED_FILE);
+  for (const [id, at] of Object.entries(cachedRefusals?.at ?? {})) {
+    // Drop entries already past the TTL: a stage deploy may have fixed the id, and a
+    // file that never forgets would hide it forever.
+    if (typeof at === "number" && Date.now() - at < REFUSAL_TTL_MS) refusedAt.set(id, at);
+  }
+  let refusalWriteChain: Promise<void> = Promise.resolve();
+  const persistRefusals = (): void => {
+    // Serialised: two refusals in flight must not interleave into a corrupt file.
+    refusalWriteChain = refusalWriteChain.then(() => {
+      const at: Record<string, number> = {};
+      for (const [id, when] of refusedAt) at[id] = when;
+      try {
+        writeJsonAtomic(REFUSED_FILE, { at }, 0);
+      } catch {
+        // a cache write failure must not fail the request that learned the refusal
+      }
+    });
+  };
   const isRefused = (id: string): boolean => {
     const at = refusedAt.get(id);
     if (at === undefined) return false;
@@ -200,11 +233,21 @@ export function createZenStage(cfg: ZenStageConfig): ZenStageHandle {
     upstream,
     ready,
     serves: (id) => served.has(id),
-    ids: () => [...served].filter((id) => KNOWN.has(id)),
+    // Publish only what the stage ACTUALLY answers.
+    //
+    // "In the catalog" is not "can answer": the stage lists ids it then rejects with a
+    // 400 whose body reads "The supported API...". Measured 2026-11-21:
+    // `deepseek-v4.1-flash-free` was listed by /zen/v1/models, advertised as
+    // `zen-stage/deepseek-v4.1-flash-free`, and answered 400 on every call (2.2-3.7s
+    // each). The refusal memo already stopped the ROUTING from retrying, but the id
+    // stayed in /v1/models, so a caller could still pick a model that is guaranteed to
+    // fail. Withholding it is the honest catalogue.
+    ids: () => [...served].filter((id) => KNOWN.has(id) && !isRefused(id)),
     describe: (id) => KNOWN.get(id),
     refused: isRefused,
     noteRefused: (id) => {
       refusedAt.set(id, Date.now());
+      persistRefusals();
     },
   };
 }
