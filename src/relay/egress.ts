@@ -2288,6 +2288,13 @@ export async function relayFetch(
       // unusable" for a minute.
       const viaFree = await proxyAttempt(targetUrl, init, u, model, freeBudget, "free");
       if (viaFree) return viaFree;
+      // A free exit answers in p50 5.6s / p90 ~11s, so THIS rung is the most expensive
+      // thing the ladder owns before the walk. Bench it for a minute once it has had a
+      // real turn - otherwise every request pays its budget again to be told the same
+      // thing, which is what put the p95 at 25.4s (measured 2026-11-22 00:19 over 30
+      // minutes). The marker is per row, and it is set AFTER the attempt, not instead of
+      // it: a probe failure must never bench the tier (that bug cost 13s vs 2.7s).
+      markIdentitySpent("free", u.origin, model);
     }
   }
 
