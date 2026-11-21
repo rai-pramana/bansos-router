@@ -369,6 +369,15 @@ const FREE_PROXY_MIN_EXIT_MS = 10_000;
  * ceiling (not this phase budget) is the honest bound.
  */
 const IDENTITY_PHASE_MS = Math.floor(FAILED_WALK_DEADLINE_MS / 2);
+/**
+ * What the FREE proxy tier may spend before the walk.
+ *
+ * It is the ladder's second rung and it is genuinely free, but it is also the slowest
+ * identity this file knows: p50 5.6s, p90 ~11s, and only ~75% reliable when spaced. The
+ * rung is therefore funded at the floor one free exit needs to finish, never from the
+ * walk's clock, and a total failure marks it spent for a minute.
+ */
+const FREE_PREWALK_BUDGET_MS = envMs("BANSOS_FREE_PROXY_PREWALK_MS", 10_000);
 
 /**
  * How long the POST-WALK fallbacks may take, measured separately from the walk.
@@ -2253,9 +2262,20 @@ export async function relayFetch(
   // Free proxy tier, before the walk: it costs nothing and the list refreshes hourly.
   // A free exit that is spent carries its own 12s penalty inside the pool, so an
   // exhausted free tier returns in one cheap check rather than trying each exit again.
-  if (freeProxyCount() > 0 && !pastCeiling() && identityBudget() > FREE_PROXY_MIN_EXIT_MS) {
-    const viaFree = await proxyAttempt(targetUrl, init, u, model, identityBudget(), "free");
-    if (viaFree) return viaFree;
+  // The free tier gets its OWN clock, not the walk's: a harvested exit answers in
+  // p50 5.6s / p90 ~11s, while the identity phase is only half the walk budget (4s). Gating
+  // it on `identityBudget()` therefore skipped the rung on every request - measured
+  // 2026-11-21 23:57, three zen turns at 1.1-1.9s, all served by relays, free pool never
+  // asked. Two clocks in sequence is a real cost, so the rung is bounded AND remembered:
+  // one failed attempt marks it spent for a minute, instead of 10s on every request.
+  if (freeProxyCount() > 0 && !pastCeiling() && !identitySpent("free", u.origin, model)) {
+    const freeBudget = Math.min(FREE_PREWALK_BUDGET_MS,
+      Math.max(0, REQUEST_CEILING_MS - (Date.now() - requestStartedAt)));
+    if (freeBudget >= FREE_PROXY_MIN_EXIT_MS) {
+      const viaFree = await proxyAttempt(targetUrl, init, u, model, freeBudget, "free");
+      if (viaFree) return viaFree;
+      markIdentitySpent("free", u.origin, model);
+    }
   }
 
   // The FIRST candidate goes alone: on a healthy fleet it is the one that

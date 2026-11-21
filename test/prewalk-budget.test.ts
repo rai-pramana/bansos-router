@@ -35,7 +35,7 @@ test("the pre-walk clock is capped so the walk keeps a share", () => {
 test("the PAID pool is not a pre-walk identity; the FREE tier is", () => {
   const phase = src.slice(src.indexOf("const identityDeadline"), src.indexOf("// The FIRST candidate goes alone"));
   assert.ok(/warpAttempt/.test(phase), "WARP is the first rung of the ladder");
-  assert.match(phase, /proxyAttempt\(targetUrl, init, u, model, identityBudget\(\), "free"\)/,
+  assert.match(phase, /proxyAttempt\(targetUrl, init, u, model, freeBudget, "free"\)/,
     "the FREE tier is the second rung: it costs nothing, so it may use the identity clock");
   assert.ok(!/proxyAttempt\([^)]*identityBudget\(\), "paid"\)/.test(phase),
     "the PAID tier must never run in front of the walk - measured 13/16 with it there vs 16/16 without");

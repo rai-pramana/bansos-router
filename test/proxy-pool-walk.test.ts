@@ -84,7 +84,7 @@ test("the ladder is WARP -> free pool -> walk -> house -> paid pool", () => {
   );
   assert.match(phase, /warpAttempt/,
     "WARP is the first rung: cheap (~2.4s) and no Vercel FOT");
-  assert.match(phase, /proxyAttempt\(targetUrl, init, u, model, identityBudget\(\), "free"\)/,
+  assert.match(phase, /proxyAttempt\(targetUrl, init, u, model, freeBudget, "free"\)/,
     "the FREE tier is the second rung: costs nothing, so its latency is the only risk");
   assert.ok(!/"paid"/.test(phase),
     "the PAID tier must never run in front of the walk");
