@@ -2776,6 +2776,18 @@ async function runChatForward(
           ? parseRetryAfterMs(upstreamRes.headers.get("retry-after")) ?? retryAfterFromMessage(errorMsg)
           : undefined;
       if (!transient && !zenRetired) {
+        // A stage 400/404 is "not this id" - a property of the stage's routing table,
+        // not a quota. Record it so the next request skips the stage instead of buying
+        // the same answer again.
+        //
+        // This is the path a caller reaches by dialling the LABEL
+        // (`zen-stage/<id>`): the labelled entry has its own upstream, so it never
+        // passes through the stage attempt that records refusals. Measured 2026-11-21:
+        // without this the refusal was re-bought on every single request (0.9-2.4s).
+        if ((upstreamRes.status === 400 || upstreamRes.status === 404) &&
+            currentUpstream.id === "zen-stage" && zenStage) {
+          zenStage.noteRefused(current.upstreamId ?? current.id);
+        }
         log.warn("upstream rejected", {
           model: current.id,
           upstream: currentUpstream.id,
