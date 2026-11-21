@@ -10,6 +10,7 @@ import {
   noteNonWarpServed,
   noteWarpLatency,
   noteWarpServed,
+  resetWarpCache,
   rotateWarpInBackground,
   warpAvailable,
 } from "./warp.js";
@@ -410,7 +411,18 @@ async function warpAttempt(
     }
     await res.body?.cancel();
   } catch {
-    return null; // proxy down mid-request: keep the relay's answer
+    // Proxy down mid-request: keep the relay's answer — but do NOT keep the
+    // cached "available" verdict that said it was up.
+    //
+    // `warpAvailable()` caches a POSITIVE answer for a full minute. When the
+    // tunnel dies after that probe (daemon restart, interface flap, Cloudflare
+    // edge drop), every request for the next minute paid the whole identity
+    // budget waiting on a proxy that was already gone, and then served from the
+    // relay anyway. Measured 2026-11-21: 40/40 kilo requests were served by WARP,
+    // so a dead tunnel is the SINGLE point of failure for that lane — it must
+    // cost one slow request, not sixty.
+    resetWarpCache();
+    return null;
   }
 
   // This WARP IP is spent for this row: start a fresh registration BEHIND the

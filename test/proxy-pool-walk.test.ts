@@ -187,3 +187,37 @@ test("the family interleave cannot drag a busy address back in front", () => {
   assert.match(egress, /return interleaveByFamily\(rotIdle\)\.concat\(interleaveByFamily\(rotBusy\)\);/,
     "idle family-round-robin must come entirely before the busy one");
 });
+
+/**
+ * A dead tunnel costs ONE request, not a minute.
+ *
+ * `warpAvailable()` caches a POSITIVE verdict for 60s (AVAILABLE_TTL_MS). Nothing
+ * invalidated it when the tunnel died AFTER the probe: `warpAttempt`'s catch simply
+ * returned null and the cached "ok" stood, so every request for the rest of the
+ * minute paid the whole identity budget waiting on a proxy that was gone — then
+ * served from the relay anyway.
+ *
+ * That lane is not hypothetical: 40/40 kilo requests were served by WARP
+ * (measured 2026-11-21), so a dead tunnel is the single point of failure for it.
+ */
+test("a mid-request WARP failure invalidates the cached positive verdict", () => {
+  // The catch must reset the cache, not merely return null.
+  const catchBlock = egress.slice(
+    egress.indexOf("const res = await proxied();"),
+    egress.indexOf("// This WARP IP is spent for this row"),
+  );
+  assert.match(catchBlock, /catch \{/,
+    "the proxied call must still be guarded");
+  assert.match(catchBlock, /resetWarpCache\(\);/,
+    "a transport failure must drop the cached 'available' answer");
+  assert.match(catchBlock, /return null;/,
+    "and still hand the caller the relay's answer");
+  // The reset must come BEFORE returning, or it never runs.
+  assert.ok(
+    catchBlock.indexOf("resetWarpCache();") < catchBlock.indexOf("return null;"),
+    "the cache reset has to happen before the early return",
+  );
+  // The symbol has to be imported, or the call is a runtime error.
+  assert.match(egress, /resetWarpCache,\n\s*rotateWarpInBackground,/,
+    "resetWarpCache must be imported from warp.js");
+});
