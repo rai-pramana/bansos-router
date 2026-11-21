@@ -3168,6 +3168,26 @@ export async function gzipBodyForTest(
   return packed ? { body: packed.bytes as unknown as BodyInit, gzipped: true } : { body, gzipped: false };
 }
 
+// Self-hosted relays can be closed to the world: they answer 401 unless the caller
+// sends the shared secret. Send it only to the hosts that expect it — the Vercel
+// fleet forwards unknown headers upstream, so a blanket token would leak the secret
+// to every provider it proxies.
+export function relayTokenFor(relayUrl: string): string | null {
+  const token = process.env.BANSOS_RELAY_TOKEN;
+  if (!token) return null;
+  const hosts = (process.env.BANSOS_RELAY_TOKEN_HOSTS ?? "go.altare.global")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  let host = "";
+  try {
+    host = new URL(relayUrl).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  return hosts.some((h) => host === h || host.endsWith(`.${h}`)) ? token : null;
+}
+
 async function relayOnce(
   relayUrl: string,
   u: URL,
@@ -3177,6 +3197,8 @@ async function relayOnce(
   const headers = new Headers(init.headers);
   headers.set("x-relay-target", u.origin);
   headers.set("x-relay-path", `${u.pathname}${u.search}`);
+  const relayToken = relayTokenFor(relayUrl);
+  if (relayToken !== null) headers.set("x-relay-token", relayToken);
   const wire = packed !== null && relayTakesGzip(relayUrl) ? packed : null;
   if (wire !== null) {
     // Drop any inbound length/encoding the caller set: the wire body is now gzip.
