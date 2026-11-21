@@ -224,6 +224,14 @@ function startServer(
   // request forced ready() — three timer ticks published nothing. Refresh
   // first, then publish, and retry fast while the list is still empty.
   let stageRetryMs = 5_000;
+  // Re-publish on a timer even after a SUCCESSFUL publish.
+  //
+  // Publishing used to happen once and never again: `published > 0` returned without
+  // scheduling another tick. That was fine while the catalogue could only grow, but the
+  // stage also WITHDRAWS ids it refuses (measured 2026-11-21: a 400 id stayed in
+  // /v1/models for the life of the process). Five minutes is short enough that a caller
+  // stops seeing a dead model, and the call is a cheap in-memory set operation.
+  const STAGE_LABEL_REFRESH_MS = 5 * 60_000;
   const settleStageLabel = async () => {
     if (!stage) return;
     // Publish FIRST: the id list is seeded from disk, so the label exists on the
@@ -234,7 +242,8 @@ function startServer(
       published = publishStageLabel();
     }
     if (published > 0) {
-      stageRetryMs = 10 * 60_000;
+      stageRetryMs = STAGE_LABEL_REFRESH_MS;
+      setTimeout(() => void settleStageLabel(), STAGE_LABEL_REFRESH_MS).unref?.();
       return;
     }
     log.warn("catalog: zen-stage label pending - stage catalog still unknown", {
