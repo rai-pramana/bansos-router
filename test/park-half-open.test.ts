@@ -49,7 +49,9 @@ test("a parked model that recovered is served again once the probe interval pass
   const stub = await stubUpstream();
   const log = createLogger({ level: "error" });
   const upstream: Upstream = {
-    id: "stub",
+    // "zen" is a real UpstreamSource id; the model must be seeded under a source the
+    // catalog knows, and the stub only needs to be the place requests land.
+    id: "zen",
     // local-openai is the honest kind here: a stub on loopback, no relay ladder to walk.
     kind: "local-openai",
     relayAllowed: false,
@@ -62,7 +64,7 @@ test("a parked model that recovered is served again once the probe interval pass
     modelDef({
       id: "stub/model",
       name: "stub/model",
-      source: "stub",
+      source: "zen",
       reasoning: false,
       contextWindow: 4096,
       maxTokens: 1024,
