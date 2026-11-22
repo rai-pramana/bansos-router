@@ -135,9 +135,11 @@ test("the free tier is a file-backed tier that precedes the paid pool", () => {
   assert.match(pool, /if \(st\.mtimeMs === _freeCache\.mtime\) return _freeCache\.list;/,
     "the file must be re-read only when it changes");
   // Free entries come first in the merged list: the paid pool is the LAST resort before
-  // the house IP, so it must never displace a free exit that could have served.
-  assert.match(pool, /const free = freeProxies\(\);\n\s*const out: string\[\] = \[\];\n\s*for \(const f of free\) if \(!out\.includes\(f\)\) out\.push\(f\);\n\s*for \(const p of configuredProxies\(\)\) if \(!out\.includes\(p\)\) out\.push\(p\);/,
-    "the merged pool must put the free exits first and the paid pool last");
+  // the house IP, so it must never displace a free exit that could have served. URnetwork
+  // is a free-plan rung of its own and slots between them (its own list, its own ladder
+  // step), never in front of a harvested exit and never inside the metered pool.
+  assert.match(pool, /const free = freeProxies\(\);\n\s*const out: string\[\] = \[\];\n\s*for \(const f of free\) if \(!out\.includes\(f\)\) out\.push\(f\);\n[\s\S]{0,400}?for \(const p of configuredUrProxies\(\)\) if \(!out\.includes\(p\)\) out\.push\(p\);\n\s*for \(const p of configuredProxies\(\)\) if \(!out\.includes\(p\)\) out\.push\(p\);/,
+    "the merged pool must put the free exits first, URnetwork next, and the paid pool last");
   // A free exit recovers in ~10s, a paid one in minutes: one penalty for both would bench
   // a working free address eight ninths of the time.
   assert.match(pool, /const FREE_PROXY_PENALTY_MS = 12_000;/,

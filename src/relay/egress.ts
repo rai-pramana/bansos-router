@@ -18,10 +18,12 @@ import {
   allProxies,
   freeProxyCount,
   isFreeProxy,
+  isUrProxy,
   noteProxyFailed,
   noteProxyServed,
   pickProxies,
   proxyEgressAvailable,
+  urProxyCount,
 } from "./proxy-egress.js";
 
 // only known keyless upstream origins may be targeted via the relay; each entry must equal an upstream chatUrl origin
@@ -567,7 +569,7 @@ async function proxyAttempt(
   // the paid tier only after the house IP, so one function serves both rungs; without the
   // filter the pre-walk call would spend money and the tail call would repeat the free
   // exits it already tried.
-  tier: "all" | "free" | "paid" = "all",
+  tier: "all" | "free" | "ur" | "paid" = "all",
 ): Promise<Response | null> {
   // A zero/negative budget means the pre-walk clock is spent: ask nobody rather
   // than fetch with an already-expired signal (which would look like a transport
@@ -578,7 +580,7 @@ async function proxyAttempt(
   // 2026-11-22 00:00 on kilo: a free exit answered in 2.7s while the tier was skipped and
   // a PAID exit served the same request in 13s. The free tier therefore skips the probe
   // and relies on its own per-exit outcomes; the paid pool keeps it (a fixed, small list).
-  if (tier !== "free" && !(await proxyEgressAvailable())) return null;
+  if (tier !== "free" && tier !== "ur" && !(await proxyEgressAvailable())) return null;
   // How many exits this attempt can HONESTLY fund.
   //
   // Asking four with only 20s would make the last one's slice shorter than a healthy
@@ -607,7 +609,13 @@ async function proxyAttempt(
     // honest after filtering (a paid-only call would otherwise receive the free heads and
     // discard them all).
     const tierOk = (p: string): boolean =>
-      tier === "all" ? true : tier === "free" ? isFreeProxy(p) : !isFreeProxy(p);
+      tier === "all"
+        ? true
+        : tier === "free"
+          ? isFreeProxy(p)
+          : tier === "ur"
+            ? isUrProxy(p)
+            : !isFreeProxy(p) && !isUrProxy(p);
     for (const p of pickProxies(allProxies().length, scope).filter(tierOk)) {
       if (chosen.length >= want) break;
       const need = isFreeProxy(p) ? FREE_PROXY_MIN_EXIT_MS : PROXY_MIN_EXIT_MS;
@@ -666,9 +674,14 @@ async function proxyAttempt(
       const res = await proxied();
       if (res.status !== 429 && res.status !== 402) {
         noteProxyServed(proxy, Date.now(), scope);
-        // Label the tier that actually served: "proxy" vs "proxy-free" is the only way to
-        // read back whether the free tier added capacity or just latency.
-        return markRelayUsed(res, isFreeProxy(proxy) ? FREE_PROXY_IDENTITY_LABEL : PROXY_IDENTITY_LABEL);
+        // Label the tier that actually served: "proxy" vs "proxy-free" vs "proxy-ur" is the
+        // only way to read back whether a rung added capacity or just latency.
+        return markRelayUsed(res,
+          isFreeProxy(proxy)
+            ? FREE_PROXY_IDENTITY_LABEL
+            : isUrProxy(proxy)
+              ? UR_PROXY_IDENTITY_LABEL
+              : PROXY_IDENTITY_LABEL);
       }
       // This exit is spent, not broken: penalise briefly and move to the NEXT exit
       // rather than giving up on the pool.
@@ -2298,6 +2311,23 @@ export async function relayFetch(
     }
   }
 
+  // URnetwork rung: after the harvested list, before the walk - but ONLY on targets that
+  // meter per egress address (kilo and friends). Measured 2026-11-22 on zen production:
+  // four distinct URnetwork residential exits each answered 429 FreeUsageLimitError in
+  // the same minutes our relays answered 200, so on zen this rung buys latency and
+  // nothing else. On kilo the same exits answered 200 in 3.7-4.1s. It keeps the free
+  // tier's discipline: its own clock, and benched for a minute after a real attempt.
+  if (IP_BUCKET_TARGETS.has(u.origin) && urProxyCount() > 0 && !pastCeiling()
+      && !identitySpent("ur", u.origin, model)) {
+    const urBudget = Math.min(FREE_PREWALK_BUDGET_MS,
+      Math.max(0, REQUEST_CEILING_MS - (Date.now() - requestStartedAt)));
+    if (urBudget >= PROXY_MIN_EXIT_MS) {
+      const viaUr = await proxyAttempt(targetUrl, init, u, model, urBudget, "ur");
+      if (viaUr) return viaUr;
+      markIdentitySpent("ur", u.origin, model);
+    }
+  }
+
   // The FIRST candidate goes alone: on a healthy fleet it is the one that
   // answers, and racing would spend a request from every other address's
   // budget for nothing.
@@ -3265,6 +3295,15 @@ export const PROXY_IDENTITY_LABEL = "proxy";
  * that a query instead of an argument.
  */
 export const FREE_PROXY_IDENTITY_LABEL = "proxy-free";
+
+/**
+ * A URnetwork exit, labelled apart from both other proxy tiers.
+ *
+ * Its own rung, its own vendor, five exits and a 30 GiB/day account budget: mixing it
+ * with "proxy" or "proxy-free" would make the event log unable to show whether the rung
+ * paid for itself on kilo or only added seconds.
+ */
+export const UR_PROXY_IDENTITY_LABEL = "proxy-ur";
 
 /** The house IP's own identity, used when the fleet is spent but this machine is not. */
 export const HOUSE_IDENTITY_LABEL = "house";

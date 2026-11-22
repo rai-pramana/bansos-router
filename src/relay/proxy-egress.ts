@@ -67,6 +67,23 @@ function configuredProxies(): string[] {
 }
 
 /**
+ * URnetwork hosted proxies: their own rung, after the harvested list and before the walk.
+ *
+ * Kept in a separate variable because it is not a price tier. The vendor's free plan
+ * allows 5 hosted proxies (measured: the 6th create is refused by name) and every exit
+ * is a residential address we can rotate by removing and re-creating one. Positions:
+ * after the free pool (it costs nothing too), ahead of the relay walk ONLY for targets
+ * that meter per address - zen refuses these exits outright, so the ladder gates them.
+ */
+function configuredUrProxies(): string[] {
+  const raw = process.env.BANSOS_PROXY_EGRESS_UR ?? "";
+  return raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => /^https?:\/\//.test(s));
+}
+
+/**
  * Free proxies, refreshed by a harvest script into a FILE rather than the unit env.
  *
  * Separate from BANSOS_PROXY_EGRESS on purpose: the paid list is stable and set once,
@@ -136,6 +153,10 @@ export function allProxies(): string[] {
   const free = freeProxies();
   const out: string[] = [];
   for (const f of free) if (!out.includes(f)) out.push(f);
+  // URnetwork sits between the harvested list and the paid pool: it is a free-plan
+  // vendor whose exits answer (kilo 3.7-4.1s, measured 2026-11-22) but whose hosted
+  // proxies are capped at 5, so it is a rung of its own, not part of either list.
+  for (const p of configuredUrProxies()) if (!out.includes(p)) out.push(p);
   for (const p of configuredProxies()) if (!out.includes(p)) out.push(p);
   return out;
 }
@@ -143,7 +164,17 @@ export function allProxies(): string[] {
 /** Is this exit from the free list? Its penalties have a different shape. */
 export function isFreeProxy(url: string): boolean {
   const paid = configuredProxies();
-  return !paid.includes(url) && freeProxies().includes(url);
+  const ur = configuredUrProxies();
+  return !paid.includes(url) && !ur.includes(url) && freeProxies().includes(url);
+}
+
+/** Is this exit from the URnetwork list (its own rung, ahead of the paid pool)? */
+export function isUrProxy(url: string): boolean {
+  return configuredUrProxies().includes(url);
+}
+
+export function urProxyCount(): number {
+  return configuredUrProxies().length;
 }
 
 export function freeProxyCount(): number {
