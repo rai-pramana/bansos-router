@@ -27,6 +27,46 @@ import { resetProxyEgressCache } from "../src/relay/proxy-egress";
 
 const TARGET = "https://opencode.ai/inference/v1/chat/completions";
 
+// A relay reachable over plain http refuses keyed traffic by design (the Nodaroo
+// relay answers 401 "keyed traffic is not accepted on this relay"), so a request
+// that carries an upstream credential must never be pointed at one. Measured
+// 2026-11-23: big-pickle answered 401 in 5.0s because the walk spent a round-trip
+// on the http relay before reaching a working address.
+test("a keyed request skips the cleartext relay instead of eating its 401", async () => {
+  resetRelayRetryState();
+  const st = stubFetch(() => 200);
+  try {
+    const relay = "http://relay.example.net:9000";
+    const res = await relayFetch(state(relay), TARGET, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer sk-not-a-real-key" },
+      body: JSON.stringify({ model: "m", messages: [] }),
+    });
+    assert.equal(res.status, 200);
+    const calls = relayCalls(st.calls);
+    assert.equal(calls.length, 1, "exactly one attempt, and it is not the http relay");
+    assert.equal(calls[0]?.url, TARGET);
+  } finally {
+    st.restore();
+  }
+});
+
+test("the same request without a credential still takes the cleartext relay", async () => {
+  resetRelayRetryState();
+  const st = stubFetch(() => 200);
+  try {
+    const relay = "http://relay.example.net:9000";
+    await relayFetch(state(relay), TARGET, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", messages: [] }),
+    });
+    assert.equal(relayCalls(st.calls)[0]?.url, relay);
+  } finally {
+    st.restore();
+  }
+});
+
 function state(url: string, extras: string[] = []): RelayState {
   return {
     enabled: true,

@@ -1603,11 +1603,25 @@ export function restoreQuotaEvidenceForTest(): void {
   restoreQuotaEvidence();
 }
 
-function relayCandidates(state: RelayState, now: number, target?: URL, model?: string): string[] {
+// A loopback relay never puts the credential on a wire, so the cleartext rule
+// does not apply to it. Everything else over plain http is a real leak risk and a
+// wasted round-trip (the remote http relays refuse keyed traffic outright).
+function isLoopbackRelay(u: string): boolean {
+  return /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(u);
+}
+
+function relayCandidates(state: RelayState, now: number, target?: URL, model?: string, keyed = false): string[] {
   loadLastGood();
   const out: string[] = [];
   const push = (u: string) => {
     if (!u || out.includes(u) || penalized(u, now, target, model)) return;
+    // A request that carries an upstream credential must not be tunneled through
+    // a cleartext hop. Relay hosts that are reachable over plain http guard
+    // themselves (the Nodaroo relay answers 401 "keyed traffic is not accepted on
+    // this relay"), so trying one only burns a round-trip; and if it did accept,
+    // the key would cross the wire in the clear. Skip them for keyed traffic and
+    // keep them for the keyless lanes (kilo, llm7).
+    if (keyed && !u.startsWith("https://") && !isLoopbackRelay(u)) return;
     out.push(u);
   };
   // The preferred relay is only pinned when it is NOT a per-egress-bucket
@@ -1835,8 +1849,16 @@ export async function relayFetch(
   const u = new URL(targetUrl);
   if (!ALLOWED_TARGETS.includes(u.origin)) return fetch(targetUrl, init);
 
+  // A keyed request (an upstream credential in Authorization) is never tunneled
+  // through a cleartext relay: the http relays refuse it by design, and if one
+  // did not, the key would cross the wire unencrypted.
+  const keyed = new Headers(init.headers as HeadersInit | undefined).has("authorization");
+
   // A streaming/async body can only be sent once; keep the single-attempt path.
   if (init.body && typeof init.body !== "string" && !(init.body instanceof Uint8Array)) {
+    if (keyed && state.url && !state.url.startsWith("https://") && !isLoopbackRelay(state.url)) {
+      return fetch(targetUrl, init);
+    }
     return relayOnce(state.url!, u, init, null);
   }
 
@@ -1867,7 +1889,7 @@ export async function relayFetch(
   // them says nothing about the other 147. The daemon must not park a model
   // fleet-wide on that evidence, or the lane dies while most of the fleet is
   // still fresh.
-  const allCandidates = relayCandidates(state, now, u, model);
+  const allCandidates = relayCandidates(state, now, u, model, keyed);
   // The walk is bounded at 1 + MAX_SPREAD_ALTERNATES candidates. When the
   // fleet is mostly known-spent for this row, take the FIRST unspent
   // candidate instead of slicing blindly: with a cursor that restarts every
