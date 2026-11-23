@@ -1149,12 +1149,21 @@ export function retryAfterFromMessage(message: string): number | undefined {
   return n * 1000;
 }
 
+// A request that reached the free gate without an identity is a ROUTING
+// failure, not an empty bucket: a relay that strips x-real-ip makes the
+// upstream answer `429 Client IP address is required for free usage.` while
+// every other address still has room. Treating that as exhaustion parked the
+// model (measured 2026-11-23: 9.0 s walk, every address 429, row closed for the
+// next 2 h) and the lane stayed dead until the park expired.
+const ROUTING_429_RE = /client ip address is required/i;
+
 // A daily free-tier exhaustion, not a burst limit. OpenCode Zen answers with
 // FreeUsageLimitError and a Retry-After that points at the next UTC midnight
 // (up to 24h). The body type is the reliable signal; the long Retry-After is
 // the fallback for a gateway that drops the type but keeps the header.
 export function isQuotaExhaustion(status: number, body: string, retryAfterMs?: number): boolean {
   if (status !== 429) return false;
+  if (ROUTING_429_RE.test(body)) return false;
   if (/FreeUsageLimitError|Free usage limit reached/i.test(body)) return true;
   return retryAfterMs !== undefined && retryAfterMs >= 15 * 60_000;
 }

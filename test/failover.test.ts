@@ -353,6 +353,14 @@ test("a quota exhaustion is told apart from a burst rate limit", () => {
   assert.equal(isQuotaExhaustion(429, "too many requests", undefined), false);
   // Only 429 can be a quota rejection.
   assert.equal(isQuotaExhaustion(503, "Free usage limit reached", undefined), false);
+  // A gate that never saw an identity is complaining about the route (a relay
+  // stripped x-real-ip), not about the bucket: a day-long Retry-After must not
+  // turn that into a parked model.
+  assert.equal(
+    isQuotaExhaustion(429, '{"error":{"message":"Client IP address is required for free usage."}}', 6 * 60 * 60_000),
+    false,
+  );
+  assert.equal(isQuotaExhaustion(429, "Client IP address is required for free usage.", undefined), false);
 });
 
 test("a quota-exhausted model is parked for the upstream's window, not 15 minutes", () => {
