@@ -663,13 +663,13 @@ function sendJson(
   res: http.ServerResponse,
   status: number,
   body: unknown,
-  extraHeaders: Record<string, string> = {},
+  headers: Record<string, string> = {},
 ): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json",
     "content-length": Buffer.byteLength(payload),
-    ...extraHeaders,
+    ...headers,
     ...corsFor(res),
   });
   res.end(payload);
@@ -935,8 +935,15 @@ export function filterInjectedToolCallsTransform(callerTools: CallerTools): Tran
         const name = tc?.function?.name;
         if (typeof name === "string" && !verdict.has(tc.index)) {
           const own = callerTools.has(name);
-          verdict.set(tc.index, own);
-          const translate = own ? null : callerTools.bridge?.(name);
+          // a declared read whose path field zen advertises as filePath is buffered so the rename can
+          // run on the complete arguments; every other declared tool streams straight through
+          const rename = own && callerTools.renameOwnArgs?.(name) === true;
+          verdict.set(tc.index, own && !rename);
+          const translate = rename
+            ? (args: string) => callerTools.ownArgs?.(name, args) ?? null
+            : own
+              ? null
+              : callerTools.bridge?.(name);
           if (translate) bridged.set(tc.index, { id: tc.id, args: "", translate });
         }
         const b = bridged.get(tc.index);
@@ -1506,9 +1513,11 @@ export async function streamToChatResponse(
     .flatMap(([, c]) => {
       if (c.name === undefined) return [];
       const id = c.id ?? `call_${Math.random().toString(36).slice(2, 12)}`;
-      const fn = !callerTools || callerTools.has(c.name)
+      const fn = !callerTools
         ? { name: c.name, arguments: c.args || "{}" }
-        : callerTools.bridge?.(c.name)?.(c.args, id);
+        : callerTools.has(c.name)
+          ? (callerTools.ownArgs?.(c.name, c.args || "{}") ?? { name: c.name, arguments: c.args || "{}" })
+          : callerTools.bridge?.(c.name)?.(c.args, id);
       if (!fn) return [];
       return [{ id, type: "function" as const, function: fn }];
     });
@@ -3850,12 +3859,14 @@ export function createServer(opts: ServerOptions): http.Server {
     const ip = req.socket.remoteAddress ?? "unknown";
     const method = req.method ?? "";
 
-    // bansos-opt: loopback exempt (single-user daemon; UI polling + chat shared the
-    // 300/min bucket and starved every other endpoint)
-    const loopbackClient = ip === "127.0.0.1" || ip === "::1" || ip.startsWith("::ffff:127.");
-    if (!loopbackClient && !rateLimiter.check(ip)) {
-      log.warn("rate limit exceeded", { ip });
-      sendJson(res, 429, { error: { message: "rate limit exceeded" } });
+    const rawUrl = req.url ?? "/";
+    // agent traffic and dashboard polling both arrive from loopback, so each gets its own budget
+    const bucket = rawUrl.startsWith("/v1/") ? "api" : "ui";
+    const limiterKey = `${bucket}:${ip}`;
+    if (!rateLimiter.check(limiterKey)) {
+      const retryAfter = Math.max(1, Math.ceil(rateLimiter.retryAfterMs(limiterKey) / 1000));
+      log.warn("rate limit exceeded", { ip, bucket });
+      sendJson(res, 429, { error: { message: "rate limit exceeded" } }, { "retry-after": String(retryAfter) });
       return;
     }
 
@@ -3882,7 +3893,6 @@ export function createServer(opts: ServerOptions): http.Server {
       return;
     }
 
-    const rawUrl = req.url ?? "/";
     if (!validatePath(rawUrl)) {
       sendJson(res, 403, { error: { message: "forbidden" } });
       return;
