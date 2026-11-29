@@ -387,18 +387,27 @@ async function main(argv: string[]): Promise<void> {
 
   // always log to file (for `bansos logs`) and tee to stdout; built before the bind check
   fs.mkdirSync(LOG_DIR, { recursive: true });
-  const fileRef: { current: NodeJS.WritableStream } = {
-    current: fs.createWriteStream(LOG_FILE, { flags: "a" }),
-  };
-  // rotate an oversized log before writing, and periodically (C1)
+  // rotate an oversized log before opening the write stream, and periodically (C1)
   try {
     if (fs.statSync(LOG_FILE).size > MAX_LOG_BYTES) rotateLogFile();
   } catch {
     // no log file yet
   }
+  const fileRef: { current: NodeJS.WritableStream } = {
+    current: fs.createWriteStream(LOG_FILE, { flags: "a" }),
+  };
   const rotateTimer = setInterval(() => {
     try {
-      if (fs.statSync(LOG_FILE).size > MAX_LOG_BYTES) {
+      let size = 0;
+      try {
+        size = fs.statSync(LOG_FILE).size;
+      } catch {
+        // Recreate stream if LOG_FILE was externally removed or rotated away.
+        fileRef.current.end();
+        fileRef.current = fs.createWriteStream(LOG_FILE, { flags: "a" });
+        return;
+      }
+      if (size > MAX_LOG_BYTES) {
         fileRef.current.end();
         rotateLogFile();
         fileRef.current = fs.createWriteStream(LOG_FILE, { flags: "a" });
